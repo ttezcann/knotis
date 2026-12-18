@@ -312,6 +312,7 @@ KNOTIS_PAGE_GRAPH_DEFAULTS = {
         "enable_edge_click": True,
     },
     "nodes": {
+        "keyword_radius": 15,
         "show_keywords": True,
         "show_pages": True,
         "show_categories": False,
@@ -442,7 +443,7 @@ KNOTIS_CONCEPT_GRAPH_DEFAULTS = {
         "category_font_size": 17,
         "modal_font_size": 17,
         "preview_font_size": 15,
-        "wrap_chars": 14,
+        "wrap_chars": 17,
         "max_lines": 4,
         "outline": True,
         "font_weight": 400,
@@ -463,7 +464,7 @@ KNOTIS_CONCEPT_GRAPH_DEFAULTS = {
     "layout": {
         "fit_mode": "fit",
         "fit_padding": 18,
-        "fit_shrink": 0.85,
+        "fit_shrink": 1.0,
         "bounds_label_pad": 28,
         "fit_on_resize": True,
         "initial_zoom": 1.0,

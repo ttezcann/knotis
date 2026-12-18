@@ -774,6 +774,11 @@
   flex-shrink: 0;
 }
 
+.graph-concept-view .graph-label,
+.graph-page-view .graph-label {
+  text-rendering: geometricPrecision;
+}
+
 .graph-modal__heading {
   flex: 1 1 auto;
   min-width: 0;

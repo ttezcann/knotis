@@ -1,8 +1,8 @@
-(function () {
+(function knotisWikilinks(currentScriptSrc) {
   "use strict";
 
   if (!window.KnotisCore) {
-    console.error("[knotis] knotis-core.js must load before knotis-wikilinks.js");
+    waitForKnotisCore(knotisWikilinks, currentScriptSrc, "knotis-wikilinks.js");
     return;
   }
   const { isPlainObject, deepClone, deepMerge, fetchJsonNoStore, escapeHtml } = window.KnotisCore;
@@ -12,7 +12,7 @@
   const INLINE_TOKEN_RE = /\[\[([^\]]+)\]\]|(?<![\w/&(\[])#([A-Za-z][A-Za-z0-9_-]{0,48})\b/g;
   
   const MARK_SYNTAX_RE = /==([^=\n]+(?:=[^=\n]+)*)==/g;
-  const _SCRIPT_BASE = document.currentScript?.src || location.href;
+  const _SCRIPT_BASE = currentScriptSrc || location.href;
   function siteBaseFromScript(src) {
     try {
       const url = new URL(src || location.href, location.href);
@@ -197,7 +197,7 @@
 
 
   function parseWikilinkParts(raw) {
-    const [targetPart, ...labelParts] = raw.split("|");
+    const [targetPart, ...labelParts] = raw.replace(/\\\|/g, "|").split("|");
     const target = (targetPart || "").trim();
     const rawLabel = (labelParts.length ? labelParts.join("|") : target).trim() || target;
     const mode = labelParts.length && ["ref", "reference"].includes(rawLabel.toLowerCase()) ? "reference" : "concept";
@@ -210,7 +210,7 @@
   }
 
   function isValidWikilinkRaw(raw) {
-    return Boolean((String(raw).split("|")[0] || "").trim());
+    return Boolean(parseWikilinkParts(String(raw)).keyword);
   }
 
   function stripMarkdownDestinationWrapper(value) {
@@ -455,6 +455,35 @@
     return highlightKeywordForInlineMarkdown(text, keyword, renderOpts);
   }
 
+  function renderBreadcrumbEmphasis(html) {
+    const inlineCode = protectInlineCodeSpans(html);
+    const rendered = inlineCode.html
+      .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/__([^_\n]+)__/g, "<strong>$1</strong>")
+      .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "<em>$1</em>");
+    return restoreProtectedInlineCodeSpans(rendered, inlineCode.protectedBlocks);
+  }
+
+  function stripEmphasisMarkers(text) {
+    return String(text || "")
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+      .replace(/__([^_\n]+)__/g, "$1")
+      .replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, "$1");
+  }
+
+  function breadcrumbLinkHref(href, pageUrl) {
+    const target = stripMarkdownDestinationWrapper(href);
+    if (!pageUrl || !target) return "";
+    if (target.startsWith("#")) return new URL(pageUrl, SITE_BASE).pathname + target;
+    if (target.startsWith("/")) return target;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(target)) {
+      return /^(?:https?|mailto|tel):/i.test(target) ? target : "";
+    }
+    // Resolve against the source page first so a site's base path survives even on index.md.
+    const path = resolveRelativeHref(target, pageUrl);
+    return new URL(SITE_BASE).pathname + path.replace(/^\//, "");
+  }
+
   function renderSectionBreadcrumb(parts, opts = {}) {
     const safeParts = Array.isArray(parts)
       ? parts.map((part) => stripKnotisMetadataAttrs(part)).filter(Boolean)
@@ -462,17 +491,38 @@
     const text = safeParts.join(" > ");
     if (!safeParts.length) return { html: "", text: "" };
 
-    const { keyword, renderOpts = {}, sectionLines = [] } = opts;
+    const { keyword, renderOpts = {}, sectionLines = [], pageUrl, cardHref } = opts;
+    const labels = [];
     const segments = safeParts.map((part, index) => {
       const isLast = index === safeParts.length - 1;
       const segmentClass = isLast
         ? "wikilink-card__breadcrumb-part wikilink-card__breadcrumb-part--current"
         : "wikilink-card__breadcrumb-part";
       const sourceHeadingLine = sourceHeadingLineForPart(part, sectionLines);
+      // Keep destinations out of keyword highlighting. Search results already own
+      // their link, so only pane cards turn the labels into independent links.
+      const links = [];
+      const heading = part.replace(/`[^`\n]+`|(?<!!)\[([^\]]+)\]\(([^)]+)\)/g, (match, label, href) => {
+        if (!label) return match;
+        const resolved = breadcrumbLinkHref(href, pageUrl);
+        if (!resolved) return label;
+        const labelHtml = renderBreadcrumbEmphasis(escapePlainTextSegment(label, renderOpts, keyword));
+        links.push({
+          label,
+          html: `<a class="wikilink-card__md-link" href="${escapeHtml(resolved)}">${labelHtml}</a>`,
+        });
+        return `@@WL_LINK_${links.length - 1}@@`;
+      });
+      labels.push(heading.replace(/@@WL_LINK_(\d+)@@/g, (match, i) => links[i]?.label ?? match));
       const inner = keyword
-        ? highlightKeywordInHeadingText(part, keyword, { ...renderOpts, sourceHeadingLine })
-        : escapeHtml(part);
-      return `<span class="${segmentClass}">${inner}</span>`;
+        ? highlightKeywordInHeadingText(heading, keyword, { ...renderOpts, sourceHeadingLine })
+        : escapeHtml(heading);
+      const content = renderBreadcrumbEmphasis(inner)
+        .replace(/@@WL_LINK_(\d+)@@/g, (match, i) => links[i]?.html ?? match);
+      if (cardHref && !links.length && !content.includes("<button")) {
+        return `<a class="${segmentClass}" href="${escapeHtml(cardHref)}">${content}</a>`;
+      }
+      return `<span class="${segmentClass}">${content}</span>`;
     });
 
     const separatorHtml = `<span class="wikilink-card__breadcrumb-sep" aria-hidden="true"></span><span class="wikilink-card__breadcrumb-sep-text"> &gt; </span>`;
@@ -485,7 +535,7 @@
       ? `wikilink-card__breadcrumb ${opts.className}`
       : "wikilink-card__breadcrumb";
     return {
-      html: `<span class="${className}" aria-label="${escapeHtml(text)}">${joined}</span>`,
+      html: `<span class="${className}" aria-label="${escapeHtml(stripEmphasisMarkers(labels.join(" > ")))}">${joined}</span>`,
       text,
     };
   }
@@ -2043,6 +2093,24 @@
     return highlightBlockTarget(target);
   }
 
+  // Instant navigation rewrites every relative link to an absolute URL built from the
+  // address at load time, so heading permalinks and TOC links keep the one-shot search
+  // and pane params after they leave the address bar.
+  function stripTransientParamsFromPageLinks() {
+    const transientParams = [SEARCH_HIGHLIGHT_PARAM, SEARCH_TARGET_TEXT_PARAM, PANE_URL_PARAM];
+    for (const link of document.querySelectorAll("a[href]")) {
+      try {
+        const url = new URL(link.getAttribute("href"), location.href);
+        if (url.origin !== location.origin || url.pathname !== location.pathname) continue;
+        if (!transientParams.some((name) => url.searchParams.has(name))) continue;
+        transientParams.forEach((name) => url.searchParams.delete(name));
+        link.setAttribute("href", url.href);
+      } catch (err) {
+        console.warn("[DEBUG] stripping navigation params from a page link failed", link, err);
+      }
+    }
+  }
+
   function consumeSearchHighlightNavigation() {
     let keyword = "";
     let targetText = "";
@@ -2066,20 +2134,113 @@
     return true;
   }
 
-  function updatePaneUrlParam(paneState) {
+  // Edge panes are written to the address as "edge:source~target" (keyword ids without
+  // their "kw:" prefix); the rest of the click detail is looked up again in graph.json.
+  // The old form, "edge:" + JSON of the whole detail, is still read.
+  const EDGE_URL_SEPARATOR = "~";
+
+  function shortEdgeNodeId(id) {
+    const value = String(id || "");
+    return value.startsWith("kw:") ? value.slice(3) : value;
+  }
+
+  function edgePaneUrlValue(detail) {
+    const sourceId = shortEdgeNodeId(detail?.sourceId);
+    const targetId = shortEdgeNodeId(detail?.targetId);
+    const canShorten = sourceId && targetId
+      && !sourceId.includes(EDGE_URL_SEPARATOR) && !targetId.includes(EDGE_URL_SEPARATOR);
+    return canShorten
+      ? `edge:${sourceId}${EDGE_URL_SEPARATOR}${targetId}`
+      : "edge:" + JSON.stringify(detail);
+  }
+
+  function findGraphEdgeForPair(graphData, sourceId, targetId) {
+    const edges = Array.isArray(graphData?.edges) ? graphData.edges : [];
+    const idOf = (end) => (end && typeof end === "object" ? end.id : end);
+    const usable = (edge) => !(Array.isArray(edge.pages) && edge.pages.includes("__nav__"));
+    const same = edges.find((edge) => usable(edge) && idOf(edge.source) === sourceId && idOf(edge.target) === targetId);
+    if (same) return { relation: same.relation || null, pages: same.pages || [] };
+    const reverse = edges.find((edge) => usable(edge) && idOf(edge.source) === targetId && idOf(edge.target) === sourceId);
+    if (reverse) return { relation: reverse.relation || null, pages: reverse.pages || [] };
+    const pageOnly = (graphData?.page_hierarchy_edges || []).filter((edge) => (
+      (edge.source === sourceId && edge.target === targetId) || (edge.source === targetId && edge.target === sourceId)
+    ));
+    if (pageOnly.length) return { relation: "hierarchy", pages: [...new Set(pageOnly.map((edge) => edge.page))] };
+    return null;
+  }
+
+  async function edgeDetailFromUrlValue(raw) {
+    if (raw.startsWith("{")) return JSON.parse(raw);
+    const separatorIndex = raw.indexOf(EDGE_URL_SEPARATOR);
+    if (separatorIndex <= 0) return null;
+    const graphData = await getGraphData();
+    const nodes = new Map((graphData?.nodes || []).map((node) => [node.id, node]));
+    const resolveNode = (token) => nodes.get(token) || nodes.get(`kw:${token}`) || null;
+    const source = resolveNode(raw.slice(0, separatorIndex));
+    const target = resolveNode(raw.slice(separatorIndex + 1));
+    if (!source || !target) {
+      console.warn("[DEBUG] edge pane link names an unknown concept", raw);
+      return null;
+    }
+    const edge = findGraphEdgeForPair(graphData, source.id, target.id);
+    return {
+      sourceId: source.id,
+      sourceLabel: source.label,
+      sourceType: source.type,
+      sourceUrl: source.url || null,
+      targetId: target.id,
+      targetLabel: target.label,
+      targetType: target.type,
+      relation: edge?.relation || null,
+      pages: edge?.pages || [],
+      // A link can be opened from any page, so it lists every page where the pair
+      // meets, with the current page first.
+      preferCurrentPageScope: false,
+      contextScope: "current_page_first",
+    };
+  }
+
+  // URLSearchParams percent-encodes ":" and "~", which are safe in a query string; keep
+  // them literal so edge links read as "edge:source~target".
+  function readablePaneHref(href) {
+    return String(href).replace(/([?&]knotis-pane=)([^&#]*)/, (_, key, value) => (
+      key + value.replace(/%3A/gi, ":").replace(/%7E/gi, "~")
+    ));
+  }
+
+  // A shared pane link opens on the site home so the same pane always gets the same
+  // link, whichever lecture it was copied from.
+  function paneShareUrl() {
+    try {
+      const paneValue = new URL(location.href).searchParams.get(PANE_URL_PARAM);
+      if (!paneValue) return location.href;
+      const url = new URL(getSiteRootPath(), location.origin);
+      url.searchParams.set(PANE_URL_PARAM, paneValue);
+      return readablePaneHref(url.href);
+    } catch (err) {
+      console.warn("[DEBUG] building the pane share link failed", err);
+      return location.href;
+    }
+  }
+
+  function updatePaneUrlParam(paneState, opts = {}) {
     try {
       const url = new URL(location.href);
       const { type, keyword, content_tag: contentTag, detail } = paneState || {};
+      // A hash left from an earlier heading or TOC click would make a shared pane link
+      // also jump to that unrelated section. Restored panes keep it: their hash may be
+      // the #wikilink- target the page still has to scroll to.
+      if (type && !opts.keepUrlHash) url.hash = "";
       if (type === "keyword" || type === "reference") {
         url.searchParams.set(PANE_URL_PARAM, keyword || "");
       } else if (type === "content_tag") {
         url.searchParams.set(PANE_URL_PARAM, contentTag || "");
       } else if (type === "edge" && detail) {
-        url.searchParams.set(PANE_URL_PARAM, "edge:" + JSON.stringify(detail));
+        url.searchParams.set(PANE_URL_PARAM, edgePaneUrlValue(detail));
       } else {
         url.searchParams.delete(PANE_URL_PARAM);
       }
-      history.replaceState(history.state, "", url.href);
+      history.replaceState(history.state, "", readablePaneHref(url.href));
     } catch (err) {
       console.warn("[DEBUG] syncing pane state to the URL failed", err);
     }
@@ -2091,12 +2252,13 @@
       const value = url.searchParams.get(PANE_URL_PARAM);
       if (!value) return false;
       if (value.startsWith("edge:")) {
-        const detail = JSON.parse(value.slice(5));
-        await openEdgePane(detail, { skipFocus: true });
+        const detail = await edgeDetailFromUrlValue(value.slice(5));
+        if (!detail) return false;
+        await openEdgePane(detail, { skipFocus: true, keepUrlHash: true });
       } else if (value.startsWith("#")) {
-        await openContentTagPane(value, { skipFocus: true });
+        await openContentTagPane(value, { skipFocus: true, keepUrlHash: true });
       } else {
-        await openPane(value, { skipFocus: true });
+        await openPane(value, { skipFocus: true, keepUrlHash: true });
       }
       return true;
     } catch (err) {
@@ -2277,7 +2439,7 @@
   async function replayPaneState(state, opts = {}) {
     const entry = sanitizePaneState(state);
     if (!entry) return false;
-    const openOpts = { ...(entry.opts || {}), ...(opts || {}), historyMode: "skip" };
+    const openOpts = { ...(entry.opts || {}), ...(opts || {}), historyMode: "skip", keepUrlHash: true };
     if (entry.type === "keyword") {
       await openPane(entry.keyword, openOpts);
       return true;
@@ -3140,13 +3302,7 @@
     return cells.length > 0 && cells.every((cell) => /^:?-{2,}:?$/.test(cell));
   }
 
-  function parseTableCells(line) {
-    return line
-      .trim()
-      .replace(/^\||\|$/g, "")
-      .split("|")
-      .map((cell) => cell.trim());
-  }
+  const parseTableCells = window.KnotisCore.splitTableCells;
 
   function parseTableAlignments(separatorLine, columnCount) {
     const rawCells = parseTableCells(separatorLine);
@@ -3438,7 +3594,13 @@
   function findTableBlockAround(lines, index) {
     if (index < 0 || index >= lines.length) return null;
     let start = index;
-    while (start > 0 && lines[start - 1].trim().startsWith("|")) start--;
+    // A table nested under a bullet starts on the "- | header |" line, so the walk back
+    // must see through that list marker and stop there.
+    while (
+      start > 0
+      && stripBlockListPrefix(lines[start]) === lines[start]
+      && stripBlockListPrefix(lines[start - 1]).trim().startsWith("|")
+    ) start--;
     const block = collectTableBlock(lines, start);
     if (!block) return null;
     return index < block.end ? { start, end: block.end } : null;
@@ -5621,6 +5783,9 @@
     if (!node?.classList?.contains("mermaid")) return false;
     if (mermaidNodeExternallyRendered(node)) return false;
     if (node.dataset.knotisMermaidSource) return false;
+    // Recovery assigns page diagrams by position within the scope, not the page, so a node
+    // that still holds its own text must keep it.
+    if (normalizeMermaidSource(sourceFromMermaidNode(node))) return false;
     if (node.querySelector("svg") && !mermaidRenderLooksBroken(node)) return false;
     return true;
   }
@@ -6471,7 +6636,7 @@
         clearOrderedCounters(state, 0);
         listPrefix = closeAllPaneLists(state);
       }
-      const cells = trimmed.replace(/^\||\|$/g, "").split("|")
+      const cells = parseTableCells(trimmed)
         .map(c => `<span class="wl-sec-td">${renderInlineMarkdown(highlightKeyword(c.trim(), keyword, renderOpts), pageUrl, renderOpts)}</span>`)
         .join('<span class="wl-sec-pipe">│</span>');
       const rowHtml = `<div class="wl-sec-row wl-nav-target"${navTargetData(trimmed)}${focusAttrs}>${cells}</div>`;
@@ -6597,7 +6762,9 @@
       }
     }
     const sectionLines = getEntrySectionLines(entry);
-    const sectionBreadcrumb = renderSectionBreadcrumb(sectionParts, { keyword, renderOpts, sectionLines });
+    const sectionBreadcrumb = renderSectionBreadcrumb(sectionParts, {
+      keyword, renderOpts, sectionLines, pageUrl: entry.page_url, cardHref: opts.grouped ? href : "",
+    });
     const sectionIsPageTitle = sectionBreadcrumb.text
       && normalizeContextTitleText(sectionBreadcrumb.text) === normalizeContextTitleText(entry.page_title);
     const sectionHtml = sectionParts.length && !sectionIsPageTitle
@@ -6726,7 +6893,7 @@
       : "";
 
     const headerTitleHtml = opts.grouped
-      ? (groupedTitleRepeatsPage ? "" : `<a class="wikilink-card__page wikilink-card__page--section" href="${escapeHtml(href)}">${sectionLabel}</a>`)
+      ? (groupedTitleRepeatsPage ? "" : `<span class="wikilink-card__page wikilink-card__page--section">${sectionLabel}</span>`)
       : `<a class="wikilink-card__page" href="${escapeHtml(href)}">${escapeHtml(entry.page_title)}</a>`;
     const bodySectionHtml = opts.grouped ? "" : sectionHtml;
     const headerActionsHtml = `
@@ -6782,6 +6949,7 @@
     for (let i = 0; i < configuredPages.length; i += 1) {
       const token = String(configuredPages[i] || "").trim().replace(/^\//, "");
       if (!token) continue;
+      if (pathTokenMatches(token, entry.page_url)) return i;
       for (const candidate of candidates) {
         if (candidate === token || candidate.endsWith(token)) return i;
       }
@@ -7807,7 +7975,7 @@
     notifyPaneContentUpdated(pane);
     pane.dataset.paneType = "edge";
     pane.dataset.paneState = JSON.stringify(sanitizePaneState(paneState));
-    updatePaneUrlParam(paneState);
+    updatePaneUrlParam(paneState, opts);
     pane.classList.add("wikilink-pane--open");
     pane.removeAttribute("aria-hidden");
     syncAllContextButtons(pane);
@@ -8272,7 +8440,7 @@
     if (token !== paneOpenToken) return;
     pane.dataset.paneType = "keyword";
     pane.dataset.paneState = JSON.stringify(sanitizePaneState(paneState));
-    updatePaneUrlParam(paneState);
+    updatePaneUrlParam(paneState, opts);
     pane.classList.add("wikilink-pane--open");
     pane.removeAttribute("aria-hidden");
     syncAllContextButtons(pane);
@@ -8314,7 +8482,7 @@
     notifyPaneContentUpdated(pane);
     pane.dataset.paneType = "content_tag";
     pane.dataset.paneState = JSON.stringify(sanitizePaneState(paneState));
-    updatePaneUrlParam(paneState);
+    updatePaneUrlParam(paneState, opts);
     pane.classList.add("wikilink-pane--open");
     pane.removeAttribute("aria-hidden");
     syncAllContextButtons(pane);
@@ -8357,7 +8525,7 @@
     if (token !== paneOpenToken) return;
     pane.dataset.paneType = "reference";
     pane.dataset.paneState = JSON.stringify(sanitizePaneState(paneState));
-    updatePaneUrlParam(paneState);
+    updatePaneUrlParam(paneState, opts);
     pane.classList.add("wikilink-pane--open");
     pane.removeAttribute("aria-hidden");
     pane.querySelector(".wikilink-pane__close").addEventListener("click", closePane);
@@ -8425,7 +8593,9 @@
       const copyLinkBtn = e.target.closest(".wikilink-pane__copy-link");
       if (copyLinkBtn) {
         e.preventDefault();
-        navigator.clipboard.writeText(location.href).catch(() => {});
+        copyTextToClipboard(paneShareUrl()).catch((err) => {
+          console.warn("[DEBUG] copying the pane link failed", err);
+        });
         const prevTitle = copyLinkBtn.title;
         const prevLabel = copyLinkBtn.getAttribute("aria-label");
         copyLinkBtn.title = "Copied!";
@@ -8443,9 +8613,11 @@
         if (keyword) {
           e.preventDefault();
           e.stopPropagation();
+          const section = conceptGraphBtn.closest(".wikilink-pane__graph-section");
+          const preview = section?.querySelector(".concept-graph-preview__graph");
           document.dispatchEvent(
             new CustomEvent("knotis:open-concept-graph", {
-              detail: { keyword },
+              detail: { keyword, preview },
             })
           );
         }
@@ -8825,7 +8997,7 @@
       }
 
       
-      const pageLink = e.target.closest(".wikilink-card__page, .wikilink-module__page");
+      const pageLink = e.target.closest("a.wikilink-card__page, a.wikilink-card__breadcrumb-part, .wikilink-module__page");
       if (pageLink) {
         closePaneForModuleNavigation();
         return;
@@ -9167,6 +9339,7 @@
     ensurePaneHeaderObserver();
     const hadPendingContextNavigation = consumePendingContextNavigation();
     const hadSearchHighlightNavigation = consumeSearchHighlightNavigation();
+    stripTransientParamsFromPageLinks();
     const hadPaneUrlParam = await consumePaneUrlParam();
     if (!hadPaneUrlParam) await consumePendingPaneRestore();
     if (!hadPendingContextNavigation && !hadSearchHighlightNavigation && (location.hash.startsWith("#wikilink-") || location.hash.startsWith("#content-tag-"))) scrollToAnchor();
@@ -9225,6 +9398,7 @@
       await renderMermaidInElement(content);
       const hadPendingContextNavigation = consumePendingContextNavigation();
       const hadSearchHighlightNavigation = consumeSearchHighlightNavigation();
+      stripTransientParamsFromPageLinks();
       const hadPaneUrlParam = await consumePaneUrlParam();
       const restoredPane = hadPaneUrlParam || await consumePendingPaneRestore();
       if (!hadPendingContextNavigation && !hadSearchHighlightNavigation && !restoredPane && (location.hash.startsWith("#wikilink-") || location.hash.startsWith("#content-tag-"))) {
@@ -9254,4 +9428,50 @@
   window.KnotisWikilinks.expandIconShortcodesInRoot = expandIconShortcodesInRoot;
   window.KnotisWikilinks.renderIconToken = renderIconToken;
 
-})();
+  // Same helper in knotis-search.js and knotis-graph.js: it has to work without core.
+  // knotis-core.js can fail to load on its own (dropped connection, cut-off transfer), and with
+  // instant navigation no later page re-runs this script. Load core again under a new URL and
+  // start once it is there: once at once, once more on the next page, then give up and say so.
+  function waitForKnotisCore(start, scriptSrc, scriptName) {
+    const state = (window.__knotisCoreRetry ||= { used: 0, loading: false });
+    let reported = false;
+    const giveUp = () => {
+      if (reported) return;
+      reported = true;
+      console.error(`[knotis] knotis-core.js must load before ${scriptName}`);
+    };
+    window.addEventListener("knotis:core-ready", () => start(scriptSrc), { once: true });
+    window.addEventListener("knotis:core-failed", giveUp, { once: true });
+    const retry = () => {
+      if (window.KnotisCore || state.loading) return;
+      if (state.used >= 2) {
+        giveUp();
+        return;
+      }
+      state.used += 1;
+      state.loading = true;
+      const original = document.querySelector('script[src*="knotis-core.js"]:not([src*="knotis-retry="])');
+      const url = new URL(original?.src || "knotis-core.js", scriptSrc || location.href);
+      url.searchParams.set("knotis-retry", String(state.used));
+      console.warn(`[knotis] knotis-core.js is missing; loading it again for ${scriptName} (${state.used}/2)`);
+      const script = document.createElement("script");
+      script.src = url.href;
+      script.async = false;
+      script.addEventListener("load", () => { state.loading = false; });
+      script.addEventListener("error", () => {
+        state.loading = false;
+        if (state.used >= 2) window.dispatchEvent(new Event("knotis:core-failed"));
+      });
+      document.head.appendChild(script);
+    };
+    retry();
+    if (window.document$ && typeof window.document$.subscribe === "function") {
+      let first = true;
+      window.document$.subscribe(() => {
+        if (first) { first = false; return; }
+        retry();
+      });
+    }
+  }
+
+})(document.currentScript?.src);

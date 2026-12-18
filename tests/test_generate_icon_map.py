@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
+import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
 from knotis.builder.generate_icon_map import (
     build_icon_map,
@@ -245,6 +249,32 @@ class GenerateIconMapTests(unittest.TestCase):
 
     def test_icon_map_is_generated_not_static_mirrored(self) -> None:
         self.assertNotIn("knotis-icon-map.js", KNOTIS_ASSET_FILES)
+
+    def test_icons_dir_prefers_zensical_ui_theme(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            theme = Path(tmp) / "theme"
+            (theme / ".icons").mkdir(parents=True)
+            fake_ui = types.ModuleType("zensical_ui")
+            fake_ui.get_theme_dir = lambda: str(theme)
+            with mock.patch.dict(sys.modules, {"zensical_ui": fake_ui}):
+                self.assertEqual(zensical_icons_dir(), (theme / ".icons").resolve())
+
+    def test_icons_dir_falls_back_to_bundled_zensical_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp) / "zensical"
+            (package / "templates" / ".icons").mkdir(parents=True)
+            fake_zensical = types.ModuleType("zensical")
+            fake_zensical.__file__ = str(package / "__init__.py")
+            # A None entry makes `import zensical_ui` raise ImportError, as on Zensical 0.0.73 and older.
+            with mock.patch.dict(sys.modules, {"zensical_ui": None, "zensical": fake_zensical}):
+                self.assertEqual(zensical_icons_dir(), (package / "templates" / ".icons").resolve())
+
+    def test_installed_zensical_provides_icon_set(self) -> None:
+        # The icon tests above skip when no icon set is found, so a Zensical
+        # release that moves its icons would otherwise pass the suite silently.
+        if importlib.util.find_spec("zensical") is None:
+            self.skipTest("Zensical is not installed")
+        self.assertIsNotNone(zensical_icons_dir())
 
 
 if __name__ == "__main__":

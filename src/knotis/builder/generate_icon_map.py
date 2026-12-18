@@ -45,6 +45,16 @@ def scan_icon_tokens(md_files: list[Path]) -> set[str]:
 
 
 def zensical_icons_dir() -> Path | None:
+    # Zensical 0.0.74 moved its theme, icons included, into the zensical-ui package.
+    # The bundled templates path below covers sites still running an older Zensical.
+    try:
+        from zensical_ui import get_theme_dir
+    except ImportError:
+        pass
+    else:
+        icons_dir = Path(get_theme_dir()).resolve() / ".icons"
+        if icons_dir.is_dir():
+            return icons_dir
     try:
         import zensical
     except ImportError:

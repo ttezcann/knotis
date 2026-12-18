@@ -16,6 +16,8 @@ WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 CONTENT_TAG_RE = re.compile(r"(?<![\w/&(\[])#([A-Za-z][A-Za-z0-9_-]{0,48})\b")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 LIST_ITEM_RE = re.compile(r"^\s*(?:[*\-+]|\d+(?:\.\d+)*\.?)\s+")
+TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$")
+TABLE_LABEL_RE = re.compile(r"^\s*\|?\s*(?:\*\*?|__?)?(?=\[\[)")
 KNOTIS_METADATA_ATTR_RE = re.compile(
     r"\{[^}]*\bdata-(?:search|readaloud)-[^}]*\}",
     flags=re.I,
@@ -41,7 +43,7 @@ def _strip_trailing_heading_attrs(value: str) -> str:
 
 def split_wikilink_parts(keyword: str) -> tuple[str, str]:
     """Return (target, label) for [[target|label]] syntax."""
-    target, sep, label = keyword.partition("|")
+    target, sep, label = keyword.replace(r"\|", "|").partition("|")
     target = target.strip()
     label = (label if sep else target).strip() or target
     if sep and label.lower() in {"ref", "reference"}:
@@ -268,6 +270,23 @@ def parse_list_hierarchy(lines: list[str]) -> dict[int, str]:
         parent_map[i] = parse_list_item(lines[parent_idx])["text"]
 
     return parent_map
+
+
+def build_table_label_map(lines: list[str]) -> dict[int, tuple[int, int]]:
+    """Map table row lines to the header line and start of a linked first-column label."""
+    labels = {}
+    header = None
+    for i, line in enumerate(lines):
+        if "|" not in line or parse_heading_line(line) or parse_list_item(line):
+            header = None
+        elif i and TABLE_SEPARATOR_RE.fullmatch(line) and "|" in lines[i - 1]:
+            header = i - 1
+        elif header is not None:
+            # Explanatory cells can mention unrelated concepts.
+            label = TABLE_LABEL_RE.match(line)
+            if label:
+                labels[i] = (header, label.end())
+    return labels
 
 
 def find_transparent_list_parent_keyword(

@@ -26,6 +26,48 @@ def _jsdom_entry() -> Path | None:
     return None
 
 
+PREVIEW_FIT_CHECK = """
+        function checkCompactPreview(modal) {
+          const positions = el => [...el.querySelectorAll(".graph-node")].map(n => n.__data__);
+          const small = positions(preview), large = positions(modal);
+          const span = (nodes, axis) => {
+            const [min, max] = win.d3.extent(nodes, n => n[axis]);
+            return max - min;
+          };
+          const extent = nodes => Math.max(span(nodes, "x") / preview.clientWidth,
+            span(nodes, "y") / preview.clientHeight);
+          assert.ok(extent(small) < extent(large) * 0.95, "preview should shorten spacing relative to node size");
+          for (const axis of ["x", "y"]) {
+            for (const [i, a] of large.entries()) {
+              for (const [j, b] of large.entries()) {
+                if (a[axis] <= b[axis]) assert.ok(small[i][axis] <= small[j][axis], "keep node order");
+              }
+            }
+          }
+          for (const link of preview.querySelectorAll(".graph-link")) {
+            const { source, target } = link.__data__;
+            assert.equal(link.getAttribute("d"), `M${source.x},${source.y} L${target.x},${target.y}`);
+          }
+        }
+        const zoom = win.d3.zoomTransform(preview.querySelector("svg"));
+        const boxes = [...preview.querySelectorAll(".graph-node")]
+          .filter(n => n.style.visibility !== "hidden")
+          .map(n => {
+            const box = n.getBBox();
+            const x = n.__data__.x + box.x, y = n.__data__.y + box.y;
+            return [zoom.applyX(x), zoom.applyY(y), zoom.applyX(x + box.width), zoom.applyY(y + box.height)];
+          });
+        const margins = [
+          Math.min(...boxes.map(b => b[0])),
+          Math.min(...boxes.map(b => b[1])),
+          preview.clientWidth - Math.max(...boxes.map(b => b[2])),
+          preview.clientHeight - Math.max(...boxes.map(b => b[3])),
+        ];
+        assert.ok(Math.min(...margins) >= 0, "preview must fit every visible node and label");
+        assert.ok(Math.min(...margins) <= 0.51 + 1.5 * zoom.k, "preview should fill the limiting axis: " + margins);
+        """
+
+
 class JsAssetTests(unittest.TestCase):
     def test_all_knotis_js_assets_parse(self) -> None:
         node = _node()
@@ -1265,6 +1307,47 @@ class JsAssetTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_search_snippet_images_follow_color_scheme_and_page_width(self) -> None:
+        # A page with light/dark copies of an image shows one of them; search showed both, each
+        # at full preview size, because the snippet ignored #only-light/#only-dark and width.
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = f"""
+        import {{ JSDOM }} from {str(jsdom)!r};
+        import {{ readFileSync }} from "node:fs";
+        const fail = (message) => {{ console.error(message); process.exit(1); }};
+        const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {{
+          runScripts: "outside-only",
+          url: "https://example.test/assets/knotis-search.js",
+        }});
+        dom.window.__KNOTIS_SEARCH_TEST__ = true;
+        dom.window.eval(readFileSync({str(ASSETS_DIR / "knotis-core.js")!r}, "utf8"));
+        dom.window.eval(readFileSync({str(ASSETS_DIR / "knotis-search.js")!r}, "utf8"));
+        const holder = dom.window.document.createElement("div");
+        holder.innerHTML = dom.window.__KnotisSearchTest.renderSnippetLines([
+          '![Logo.](assets/logo.png#only-light){{align=left width="150" }}',
+          '![Logo.](assets/logo-dark.png#only-dark){{align=left width="150" }}',
+          "Example is an app.",
+          "![Screen.](assets/screen.png)",
+        ], "", "", []);
+        const figures = [...holder.querySelectorAll("figure.knotis-search-figure")];
+        if (figures.length !== 3) fail(`expected 3 figures, got ${{figures.length}}`);
+        if (!figures[0].classList.contains("knotis-search-figure--only-light")) fail("light image not marked");
+        if (!figures[1].classList.contains("knotis-search-figure--only-dark")) fail("dark image not marked");
+        if (figures[2].className !== "knotis-search-figure") fail(`plain image changed: ${{figures[2].className}}`);
+        const width = (figure) => figure.querySelector("img").style.maxWidth;
+        if (width(figures[0]) !== "150px" || width(figures[1]) !== "150px") fail(`width not kept: ${{width(figures[0])}}`);
+        if (width(figures[2])) fail("image without a width got one");
+        console.log("ok");
+        """
+        result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        css = (ASSETS_DIR / "knotis-search.css").read_text(encoding="utf-8")
+        self.assertIn('[data-md-color-scheme="slate"] .knotis-search .knotis-search-figure--only-light', css)
+        self.assertIn('body:not([data-md-color-scheme="slate"]) .knotis-search .knotis-search-figure--only-dark', css)
+
     def test_pane_fence_counts_as_one_budget_line(self) -> None:
         node = _node()
         jsdom = _jsdom_entry()
@@ -1413,6 +1496,503 @@ class JsAssetTests(unittest.TestCase):
         }}
         console.log("ok");
         """
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_edge_pane_url_param_is_short_and_reopens(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const page = "https://example.test/modules/example/";
+        const sectionLines = ["# Example", "## Pairs", "- [[Alpha]] goes with [[Beta]] here."];
+        const entry = (keyword) => ({
+          title: keyword, page_title: "Example", page_url: "modules/example/",
+          context: sectionLines[2], child_items: [], occurrence_index: 0,
+          heading_path: ["Example", "Pairs"], parent_chain: ["# Example", "## Pairs"],
+          section_lines: sectionLines, section_lines_raw: sectionLines, section_kw_offset: 2, line_idx: 2,
+        });
+        const fakeWikilinks = { alpha: [entry("alpha")], beta: [entry("beta")] };
+        const fakeGraph = {
+          nodes: [
+            { id: "kw:alpha", label: "alpha", type: "keyword" },
+            { id: "kw:beta", label: "beta", type: "keyword" },
+          ],
+          edges: [{ source: "kw:alpha", target: "kw:beta", relation: "sibling", pages: ["modules/example/"] }],
+          page_hierarchy_edges: [],
+          meta: {},
+        };
+        const fullDetail = {
+          sourceId: "kw:alpha", sourceLabel: "alpha", sourceType: "keyword", sourceUrl: null,
+          targetId: "kw:beta", targetLabel: "beta", targetType: "keyword",
+          relation: "sibling", pages: ["modules/example/"],
+          preferCurrentPageScope: true, contextScope: "current_page_first",
+        };
+        const makeDom = (url) => {
+          const dom = new JSDOM(`<!DOCTYPE html><html><body><main class="md-content__inner"><p>Example</p></main></body></html>`, {
+            pretendToBeVisual: true, runScripts: "outside-only", url,
+          });
+          dom.window.requestAnimationFrame = (callback) => dom.window.setTimeout(callback, 0);
+          dom.window.HTMLElement.prototype.scrollTo = function () {};
+          dom.window.HTMLElement.prototype.scrollIntoView = function () {};
+          dom.window.Knotis = { renderConceptGraphPreview: async () => {} };
+          dom.window.fetch = async (href) => {
+            const value = String(href);
+            if (value.includes("wikilinks.json")) return { ok: true, json: async () => fakeWikilinks };
+            if (value.includes("graph.json")) return { ok: true, json: async () => fakeGraph };
+            if (value.includes("nav_order.json")) return { ok: true, json: async () => ({ "modules/example/": 1 }) };
+            if (value.includes("references.json") || value.includes("content-tags.json")) return { ok: true, json: async () => ({}) };
+            return { ok: false, status: 404, json: async () => ({}) };
+          };
+          dom.window.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+          dom.window.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+          dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+          return dom;
+        };
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const expectEdgePane = (dom, label) => {
+          const pane = dom.window.document.getElementById("wikilink-pane");
+          if (!pane || !pane.classList.contains("wikilink-pane--open") || pane.dataset.paneType !== "edge") {
+            console.error(label + ": edge pane did not open");
+            process.exit(1);
+          }
+          if (!pane.textContent.includes("alpha + beta") || !pane.querySelector(".wikilink-card")) {
+            console.error(label + ": edge pane should show alpha + beta with a card: " + pane.textContent.slice(0, 300));
+            process.exit(1);
+          }
+          const param = new URL(dom.window.location.href).searchParams.get("knotis-pane");
+          if (param !== "edge:alpha~beta") {
+            console.error(label + ": pane param should be the short form: " + param);
+            process.exit(1);
+          }
+          if (!dom.window.location.href.includes("knotis-pane=edge:alpha~beta")) {
+            console.error(label + ": address should keep ':' and '~' readable: " + dom.window.location.href);
+            process.exit(1);
+          }
+        };
+
+        const clicked = makeDom(page);
+        await wait(50);
+        clicked.window.document.dispatchEvent(new clicked.window.CustomEvent("wikilink:open-edge-pane", { detail: fullDetail }));
+        await wait(200);
+        expectEdgePane(clicked, "graph click");
+        clicked.window.close();
+
+        const short = makeDom(`${page}?knotis-pane=${encodeURIComponent("edge:alpha~beta")}`);
+        await wait(250);
+        expectEdgePane(short, "short link");
+        short.window.close();
+
+        const legacy = makeDom(`${page}?knotis-pane=${encodeURIComponent("edge:" + JSON.stringify(fullDetail))}`);
+        await wait(250);
+        expectEdgePane(legacy, "old JSON link");
+        legacy.window.close();
+
+        const reversed = makeDom(`${page}?knotis-pane=${encodeURIComponent("edge:beta~alpha")}`);
+        await wait(250);
+        const pane = reversed.window.document.getElementById("wikilink-pane");
+        if (!pane || pane.dataset.paneType !== "edge" || !pane.querySelector(".wikilink-card")) {
+          console.error("reversed short link should still find the edge");
+          process.exit(1);
+        }
+        console.log("ok");
+        process.exit(0);
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_pane_copy_link_points_to_site_home(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const sectionLines = ["# Example", "## Second heading", "- An [[alpha]] idea."];
+        const fakeWikilinks = {
+          alpha: [{
+            title: "alpha", page_title: "Example", page_url: "modules/example/",
+            context: "- An [[alpha]] idea.", child_items: [], occurrence_index: 0,
+            heading_path: ["Example", "Second heading"], parent_chain: ["# Example", "## Second heading"],
+            section_lines: sectionLines, section_lines_raw: sectionLines, section_kw_offset: 2, line_idx: 2,
+          }],
+        };
+        // The site is served under /course/, so "home" is /course/, not the origin root.
+        const dom = new JSDOM(`<!DOCTYPE html><html><body><main class="md-content__inner">
+          <h2 id="second-heading">Second heading</h2>
+          <span id="alpha-link" class="wikilink" data-keyword="alpha" data-occurrence-index="0" data-focus-page-url="modules/example/" role="button" tabindex="0">alpha</span>
+        </main></body></html>`, {
+          pretendToBeVisual: true,
+          runScripts: "outside-only",
+          url: "https://example.test/course/modules/example/?keep=1#second-heading",
+        });
+        const win = dom.window;
+        win.requestAnimationFrame = (callback) => win.setTimeout(callback, 0);
+        win.HTMLElement.prototype.scrollTo = function () {};
+        win.HTMLElement.prototype.scrollIntoView = function () {};
+        win.Knotis = { renderConceptGraphPreview: async () => {} };
+        const copied = [];
+        Object.defineProperty(win, "isSecureContext", { value: true });
+        Object.defineProperty(win.navigator, "clipboard", { value: { writeText: async (text) => { copied.push(text); } } });
+        win.fetch = async (href) => {
+          if (String(href).includes("wikilinks.json")) return { ok: true, json: async () => fakeWikilinks };
+          if (String(href).includes("nav_order.json")) return { ok: true, json: async () => ({ "modules/example/": 1 }) };
+          if (String(href).includes("references.json") || String(href).includes("content-tags.json")) return { ok: true, json: async () => ({}) };
+          return { ok: false, status: 404, json: async () => ({}) };
+        };
+        Object.defineProperty(win.document, "currentScript", {
+          configurable: true,
+          value: { src: "https://example.test/course/assets/knotis/knotis-wikilinks.js" },
+        });
+        win.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+        win.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+        win.document.dispatchEvent(new win.Event("DOMContentLoaded", { bubbles: true }));
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        await wait(50);
+        win.document.getElementById("alpha-link").click();
+        await wait(150);
+        const button = win.document.querySelector(".wikilink-pane__copy-link");
+        if (!button) {
+          console.error("pane has no copy-link button");
+          process.exit(1);
+        }
+        button.click();
+        await wait(20);
+        if (copied.length !== 1 || copied[0] !== "https://example.test/course/?knotis-pane=alpha") {
+          console.error("copy link should be the site home with only the pane param: " + JSON.stringify(copied));
+          process.exit(1);
+        }
+        console.log("ok");
+        process.exit(0);
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_clicked_pane_drops_old_hash_but_restored_pane_keeps_it(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const page = "https://example.test/modules/example/";
+        const sectionLines = ["# Example", "## Second heading", "- An [[alpha]] idea."];
+        const fakeWikilinks = {
+          alpha: [{
+            title: "alpha", page_title: "Example", page_url: "modules/example/",
+            context: "- An [[alpha]] idea.", child_items: [], occurrence_index: 0,
+            heading_path: ["Example", "Second heading"], parent_chain: ["# Example", "## Second heading"],
+            section_lines: sectionLines, section_lines_raw: sectionLines, section_kw_offset: 2, line_idx: 2,
+          }],
+        };
+        const makeDom = (url) => {
+          const dom = new JSDOM(`<!DOCTYPE html><html><body><main class="md-content__inner">
+            <h2 id="second-heading">Second heading</h2>
+            <span id="alpha-link" class="wikilink" data-keyword="alpha" data-occurrence-index="0" data-focus-page-url="modules/example/" role="button" tabindex="0">alpha</span>
+            <span id="wikilink-alpha-0"></span>
+          </main></body></html>`, { pretendToBeVisual: true, runScripts: "outside-only", url });
+          dom.window.requestAnimationFrame = (callback) => dom.window.setTimeout(callback, 0);
+          dom.window.HTMLElement.prototype.scrollTo = function () {};
+          dom.window.HTMLElement.prototype.scrollIntoView = function () {};
+          dom.window.Knotis = { renderConceptGraphPreview: async () => {} };
+          dom.window.fetch = async (href) => {
+            if (String(href).includes("wikilinks.json")) return { ok: true, json: async () => fakeWikilinks };
+            if (String(href).includes("nav_order.json")) return { ok: true, json: async () => ({ "modules/example/": 1 }) };
+            if (String(href).includes("references.json") || String(href).includes("content-tags.json")) return { ok: true, json: async () => ({}) };
+            return { ok: false, status: 404, json: async () => ({}) };
+          };
+          dom.window.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+          dom.window.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+          dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+          return dom;
+        };
+        const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+        const clicked = makeDom(`${page}#second-heading`);
+        await wait(50);
+        clicked.window.document.getElementById("alpha-link").click();
+        await wait(150);
+        if (!clicked.window.document.querySelector(".wikilink-pane--open")) {
+          console.error("pane did not open on click");
+          process.exit(1);
+        }
+        if (clicked.window.location.href !== `${page}?knotis-pane=alpha`) {
+          console.error("a clicked pane should drop the old hash: " + clicked.window.location.href);
+          process.exit(1);
+        }
+        clicked.window.close();
+
+        const restored = makeDom(`${page}?knotis-pane=alpha#wikilink-alpha-0`);
+        await wait(200);
+        if (!restored.window.document.querySelector(".wikilink-pane--open")) {
+          console.error("pane did not reopen from the URL");
+          process.exit(1);
+        }
+        if (restored.window.location.hash !== "#wikilink-alpha-0") {
+          console.error("a pane restored from the URL should keep its hash: " + restored.window.location.href);
+          process.exit(1);
+        }
+        console.log("ok");
+        process.exit(0);
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_page_links_drop_consumed_navigation_params(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const page = "https://example.test/modules/example/";
+        const query = "?keep=1&knotis-target-text=Alpha+row&knotis-highlight=Alpha";
+        // Instant navigation has already turned relative links into absolute ones that
+        // carry the load-time query.
+        const dom = new JSDOM(`<!DOCTYPE html><html><body>
+          <nav class="md-nav--secondary"><a id="toc" href="${page}${query}#second-heading">Second</a></nav>
+          <article>
+            <h2 id="second-heading">Second <a id="permalink" class="headerlink" href="${page}${query}#second-heading">#</a></h2>
+            <a id="other" href="https://example.test/modules/other/${query}#x">Other page</a>
+          </article>
+        </body></html>`, {
+          pretendToBeVisual: true,
+          runScripts: "outside-only",
+          url: `${page}${query}#second-heading`,
+        });
+        dom.window.requestAnimationFrame = (callback) => dom.window.setTimeout(callback, 0);
+        dom.window.HTMLElement.prototype.scrollTo = function () {};
+        dom.window.HTMLElement.prototype.scrollIntoView = function () {};
+        dom.window.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+        dom.window.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+        dom.window.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+        dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 200));
+
+        const doc = dom.window.document;
+        const clean = `${page}?keep=1#second-heading`;
+        if (dom.window.location.href !== clean) {
+          console.error("address should lose the navigation params: " + dom.window.location.href);
+          process.exit(1);
+        }
+        for (const id of ["permalink", "toc"]) {
+          const href = doc.getElementById(id).getAttribute("href");
+          if (href !== clean) {
+            console.error(id + " should lose the navigation params: " + href);
+            process.exit(1);
+          }
+        }
+        const other = doc.getElementById("other").getAttribute("href");
+        if (other !== `https://example.test/modules/other/${query}#x`) {
+          console.error("links to other pages must stay unchanged: " + other);
+          process.exit(1);
+        }
+        console.log("ok");
+        process.exit(0);
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_pane_bullet_nested_table_row_expands_to_whole_table(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const dom = new JSDOM("<!DOCTYPE html><html><body data-knotis-offline-preview='true'></body></html>", {
+          runScripts: "outside-only",
+          url: "https://example.test/assets/knotis-wikilinks.js",
+        });
+        dom.window.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+        dom.window.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+        dom.window.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+        const api = dom.window.KnotisSectionRender;
+
+        const lines = [
+          "## When *not* to pick a method",
+          "- | Situation | Better option |",
+          "  | :--- | :--- |",
+          "  | First case | [[Alpha concept]] |",
+          "  | **[[Manual saving|Save]] button** | Writes a new project file. |",
+          "  | Third case | [[Beta concept]] |",
+          "",
+          "- A later bullet",
+        ];
+        for (const rowIndex of [3, 5]) {
+          const range = api.normalizeSectionWindow(lines, rowIndex, rowIndex + 1);
+          if (range.start !== 1 || range.end !== 6) {
+            console.error("row " + rowIndex + " should expand to the whole table: " + JSON.stringify(range));
+            process.exit(1);
+          }
+        }
+        const holder = dom.window.document.createElement("div");
+        holder.innerHTML = api.renderLines(lines.slice(1, 6), "modules/example/", {
+          sourceLines: lines,
+          baseLineIndex: 1,
+        });
+        const table = holder.querySelector("table");
+        if (!table || table.querySelectorAll("th").length !== 2 || table.querySelectorAll("tbody tr").length !== 3) {
+          console.error("bullet-nested table should render with header and three rows: " + holder.innerHTML);
+          process.exit(1);
+        }
+        const cells = table.querySelectorAll("tbody tr")[1].cells;
+        if (cells.length !== 2 || cells[0].textContent !== "Save button"
+            || cells[1].textContent !== "Writes a new project file."
+            || !cells[0].querySelector('strong [data-keyword="manual saving"]')) {
+          throw new Error("Alias split or lost its target: " + table.outerHTML);
+        }
+        if (holder.querySelector(".wl-sec-row")) {
+          console.error("table rows should not render as loose pipe rows: " + holder.innerHTML);
+          process.exit(1);
+        }
+        console.log("ok");
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_pane_breadcrumb_preserves_heading_links(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+
+        const entry = {
+          page_title: "What is Qualia?", page_url: "getting-started/what-is-qualia/",
+          title: "Memobook", occurrence_index: 0,
+          heading_path: ["[Data and coding tab](../tabs/data-and-coding-tab.md)", "Memobook"],
+          section_lines_raw: ["## [[Memobook]]", "- Write analytic memos."], section_kw_offset: 0,
+        };
+        const { window: win } = new JSDOM(`<main class="md-content__inner">
+          <button class="wikilink" data-keyword="memobook">Memobook</button>
+        </main>`, { pretendToBeVisual: true, runScripts: "outside-only", url: "https://example.test/course/" });
+        Object.defineProperty(win.document, "currentScript", {
+          value: { src: "https://example.test/course/assets/knotis/knotis-wikilinks.js" },
+        });
+        win.fetch = async url => ({ ok: true, json: async () =>
+          String(url).endsWith("wikilinks.json") ? { memobook: [entry] } : {} });
+        win.HTMLElement.prototype.scrollTo = () => {};
+        win.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+        win.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+        win.document.dispatchEvent(new win.Event("DOMContentLoaded"));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        win.document.querySelector(".wikilink").click();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const crumb = win.document.querySelector(".wikilink-card__breadcrumb");
+        const link = crumb.querySelector("a.wikilink-card__md-link");
+        assert.equal(link?.textContent, "Data and coding tab");
+        assert.equal(link.pathname, "/course/tabs/data-and-coding-tab/");
+        assert.equal(crumb.getAttribute("aria-label"), "Data and coding tab > Memobook");
+        assert.ok(crumb.querySelector('button[data-keyword="memobook"]'));
+        assert.equal(crumb.closest("a"), null);
+        assert.equal(crumb.querySelector("a button, a a"), null);
+
+        const parts = ["Overview", "See [**Data**](tabs/data.md?x=1&y=2#data) or `[code](x.md)`"];
+        const holder = win.document.createElement("div");
+        holder.innerHTML = win.KnotisSectionRender.renderSectionBreadcrumb(parts, {
+          keyword: "data", pageUrl: "./", cardHref: "/course/#wikilink-data-0",
+        }).html;
+        assert.deepEqual([...holder.querySelectorAll("a")].map(a => a.getAttribute("href")),
+          ["/course/#wikilink-data-0", "/course/tabs/data/?x=1&y=2#data"]);
+        assert.equal(holder.querySelector("strong mark").textContent, "Data");
+        assert.equal(holder.querySelector("code").textContent, "[code](x.md)");
+        holder.innerHTML = win.KnotisSectionRender.renderSectionBreadcrumb(parts, {
+          keyword: "data", renderOpts: { renderMode: "search" },
+        }).html;
+        assert.equal(holder.querySelector("a"), null);
+        assert.equal(holder.textContent, "Overview > See Data or [code](x.md)");
+        win.close();
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_pane_breadcrumb_renders_heading_emphasis(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const dom = new JSDOM("<!DOCTYPE html><html><body data-knotis-offline-preview='true'></body></html>", {
+          runScripts: "outside-only",
+          url: "https://example.test/assets/knotis-wikilinks.js",
+        });
+        dom.window.fetch = async () => ({ ok: false, status: 404, json: async () => ({}) });
+        dom.window.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+        dom.window.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+        const api = dom.window.KnotisSectionRender;
+
+        const parts = ["Uses of **methods**", "When *not* to pick a method"];
+        for (const keyword of ["", "alpha concept"]) {
+          const crumb = api.renderSectionBreadcrumb(parts, { keyword });
+          const holder = dom.window.document.createElement("div");
+          holder.innerHTML = crumb.html;
+          const em = holder.querySelector(".wikilink-card__breadcrumb-part--current em");
+          const strong = holder.querySelector(".wikilink-card__breadcrumb-part strong");
+          if (!em || em.textContent !== "not" || !strong || strong.textContent !== "methods") {
+            console.error("breadcrumb emphasis should render (keyword=" + keyword + "): " + crumb.html);
+            process.exit(1);
+          }
+          if (holder.textContent.includes("*")) {
+            console.error("breadcrumb should not show emphasis markers: " + holder.textContent);
+            process.exit(1);
+          }
+          const label = holder.firstElementChild.getAttribute("aria-label");
+          if (label !== "Uses of methods > When not to pick a method") {
+            console.error("breadcrumb aria-label should drop emphasis markers: " + label);
+            process.exit(1);
+          }
+        }
+        console.log("ok");
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
         result = subprocess.run(
             [node, "--input-type=module", "-e", script],
             capture_output=True,
@@ -3057,6 +3637,48 @@ class JsAssetTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
 
+    def test_glossary_pane_pins_folders_and_pages_without_reordering_path(self) -> None:
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+        import assert from "node:assert/strict";
+
+        const nav = ["tabs/evidence/", "panes-old/a/", "guide/start/", "panes/wh/", "panes/nested/memobook/"];
+        const entries = nav.map(page_url => ({
+          title: "analytic memos", page_url, page_title: page_url,
+          context: "See [[analytic memos]].", occurrence_index: 0,
+        }));
+        const pane = { order: ["panes", "start.md"] };
+        const data = {
+          "wikilinks.json": { "analytic memos": entries.reverse() },
+          "nav_order.json": Object.fromEntries(nav.map((url, i) => [url, i])),
+          "graph.json": { meta: { knotis: { defaults: { pane } } } },
+        };
+        const { window: win } = new JSDOM(`<main class="md-content__inner">
+          <button class="wikilink" data-keyword="analytic memos">analytic memos</button>
+        </main>`, { pretendToBeVisual: true, runScripts: "outside-only", url: "https://example.test/explore/glossary/" });
+        win.fetch = async url => ({ ok: true, json: async () => data[String(url).split("/").pop()] || {} });
+        win.HTMLElement.prototype.scrollTo = () => {};
+        win.eval(readFileSync("__ASSETS__/knotis-core.js", "utf8"));
+        win.eval(readFileSync("__ASSETS__/knotis-wikilinks.js", "utf8"));
+        win.document.dispatchEvent(new win.Event("DOMContentLoaded"));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        win.document.querySelector(".wikilink").click();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const urls = selector => [...win.document.querySelectorAll(selector)].map(el => el.dataset.pageUrl);
+        assert.deepEqual(urls(".wikilink-module"), [nav[3], nav[4], nav[2], nav[0], nav[1]]);
+        assert.deepEqual(urls(".learning-path__item"), nav);
+        win.close();
+        """.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
     def test_pane_learning_panel_carries_configured_graph_path_size(self) -> None:
         node = _node()
         jsdom = _jsdom_entry()
@@ -3241,6 +3863,657 @@ class JsAssetTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_pane_mermaid_keeps_its_own_source_during_recovery(self) -> None:
+        # Recovery fills a sourceless diagram from the page's diagrams by position within the
+        # pane card, not within the page. A pane card whose diagram text is present but not yet
+        # captured used to be overwritten with the page's first diagram.
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const fail = (message) => { console.error(message); process.exit(1); };
+        const FIRST = "flowchart TD\\n    A[\\"First\\"] --> B[\\"Second\\"]";
+        const OTHER = "flowchart LR\\n    C[\\"Other\\"] --> D[\\"Diagram\\"]";
+        const pageHtml = `<!DOCTYPE html><html><body><article class="md-content__inner">
+          <pre class="mermaid"><code>${FIRST}</code></pre>
+          <pre class="mermaid"><code>${OTHER}</code></pre>
+        </article></body></html>`;
+        const dom = new JSDOM(`<!DOCTYPE html><html><body>
+          <main class="md-content"><article class="md-content__inner md-typeset"></article></main>
+          <div id="card"><div class="wl-sec-mermaid"><div class="mermaid"></div></div></div>
+          <div id="empty-card"><div class="wl-sec-mermaid"><div class="mermaid"></div></div></div>
+        </body></html>`, { pretendToBeVisual: true, runScripts: "outside-only", url: "https://example.test/guide/a/" });
+        const win = dom.window;
+        win.requestAnimationFrame = (callback) => win.setTimeout(callback, 0);
+        win.HTMLElement.prototype.scrollTo = function () {};
+        win.matchMedia = win.matchMedia || (() => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+        win.fetch = async (url) => String(url).includes("/guide/a/")
+          ? { ok: true, status: 200, text: async () => pageHtml, json: async () => ({}) }
+          : { ok: true, status: 200, text: async () => "", json: async () => ({}) };
+        win.console.warn = () => {};
+        win.eval(readFileSync("__CORE__", "utf8"));
+        win.eval(readFileSync("__WIKILINKS__", "utf8"));
+        const api = win.KnotisMermaid;
+        if (!api?.recover) fail("KnotisMermaid.recover missing");
+
+        const cardNode = win.document.querySelector("#card .mermaid");
+        cardNode.textContent = OTHER;
+        await api.recover(win.document.getElementById("card"));
+        const kept = api.normalize(api.source(win.document.querySelector("#card .mermaid")));
+        if (kept !== api.normalize(OTHER)) fail("pane diagram was replaced with: " + kept);
+
+        await api.recover(win.document.getElementById("empty-card"));
+        const filled = api.normalize(api.source(win.document.querySelector("#empty-card .mermaid")));
+        if (filled !== api.normalize(FIRST)) fail("empty diagram was not recovered: " + filled);
+        console.log("ok");
+        process.exit(0);
+        """
+        script = (
+            script.replace("__JSDOM__", str(jsdom))
+            .replace("__CORE__", str(ASSETS_DIR / "knotis-core.js"))
+            .replace("__WIKILINKS__", str(ASSETS_DIR / "knotis-wikilinks.js"))
+        )
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_page_graph_modal_column_layout(self) -> None:
+        # The page-graph modal lays concepts out in columns by level, like the concept graph,
+        # instead of rings around the page node, where crowded levels overlapped.
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const fail = (message) => { console.error(message); process.exit(1); };
+        const dom = new JSDOM("<!DOCTYPE html><html><body><main class='md-content'></main></body></html>", {
+          pretendToBeVisual: true, runScripts: "outside-only", url: "https://example.test/guide/a/",
+        });
+        const win = dom.window;
+        win.requestAnimationFrame = (callback) => win.setTimeout(callback, 0);
+        win.fetch = async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => "" });
+        win.matchMedia = win.matchMedia || (() => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+        win.console.warn = () => {};
+        win.eval(readFileSync("__CORE__", "utf8"));
+        win.eval(readFileSync("__GRAPH__", "utf8"));
+        const layout = win.Knotis?.layouts?.pageColumns;
+        if (typeof layout !== "function") fail("Knotis.layouts.pageColumns missing");
+
+        const PAGE = "guide/a/";
+        const FONT = 14;
+        const RADIUS = 18;
+        // Build a page whose concept tree has `shape[i]` concepts at level i + 1.
+        function buildPage(shape, extraLabelWords = 2) {
+          const nodes = [{ id: `page:${PAGE}`, type: "page", label: "Guide A" }];
+          const edges = [];
+          const levelIds = [];
+          shape.forEach((count, levelIndex) => {
+            const ids = [];
+            for (let i = 0; i < count; i += 1) {
+              const id = `kw:l${levelIndex + 1}-${String(i).padStart(2, "0")}`;
+              const words = Array.from({ length: extraLabelWords }, (_, w) => `word${w}`).join(" ");
+              nodes.push({ id, type: "keyword", label: `item ${levelIndex + 1} ${i} ${words}` });
+              ids.push(id);
+              if (levelIndex === 0) {
+                edges.push({ source: `page:${PAGE}`, target: id, relation: "page" });
+              } else {
+                const parents = levelIds[levelIndex - 1];
+                const parent = parents[Math.floor((i * parents.length) / count)];
+                edges.push({ source: parent, target: id, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+              }
+            }
+            levelIds.push(ids);
+          });
+          return { nodes, edges, levelIds };
+        }
+        const options = (visibleIds) => ({
+          visibleIds,
+          radiusFor: (node) => (node.type === "page" ? 30 : RADIUS),
+          fontSizeFor: () => FONT,
+          wrapCharsFor: () => 26,
+          maxLines: 3,
+        });
+
+        // Leaf runs may wrap into several curved columns, so the checks are geometric: every
+        // visible node has its own box, each child sits further out than its parent, and on
+        // each side the top-to-bottom order follows the parents' order.
+        const labelBox = (result, n) => {
+          const a = result.anchors.get(n.id);
+          const r = n.type === "page" ? 30 : RADIUS;
+          const w = Math.max(2 * r, String(n.label).length * FONT * 0.5);
+          return { left: a.x - w / 2, right: a.x + w / 2, top: a.y - r, bottom: a.y + r + 4 + FONT * 1.1 };
+        };
+        function checkNoOverlap(result, nodes, label) {
+          const boxes = nodes.map((n) => ({ id: n.id, box: labelBox(result, n) }));
+          for (let i = 0; i < boxes.length; i += 1) {
+            for (let j = i + 1; j < boxes.length; j += 1) {
+              const a = boxes[i].box;
+              const b = boxes[j].box;
+              if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+                fail(`${label}: ${boxes[i].id} overlaps ${boxes[j].id}`);
+              }
+            }
+          }
+        }
+        const sideOf = (result, id) => Math.sign(result.anchors.get(id).x - result.anchors.get(`page:${PAGE}`).x) || 1;
+        const distOf = (result, id) => {
+          const a = result.anchors.get(id);
+          const p = result.anchors.get(`page:${PAGE}`);
+          return Math.hypot(a.x - p.x, a.y - p.y);
+        };
+
+        function checkColumns(result, nodes, levelIds, label) {
+          nodes.forEach((n) => {
+            const a = result.anchors.get(n.id);
+            if (!a || !Number.isFinite(a.x) || !Number.isFinite(a.y)) fail(`${label}: no anchor for ${n.id}`);
+          });
+          levelIds.forEach((ids, levelIndex) => {
+            ids.forEach((id) => {
+              if (result.levels.get(id) !== levelIndex + 1) fail(`${label}: ${id} level ${result.levels.get(id)} != ${levelIndex + 1}`);
+              if (levelIndex === 0 && distOf(result, id) < 120) fail(`${label}: ${id} too close to the page node`);
+            });
+          });
+          checkNoOverlap(result, nodes, label);
+        }
+
+        // Children follow their parents' order (top to bottom on each side), so tree edges do not
+        // cross, and every child sits further from the page node than its parent.
+        function checkOrder(result, edges, label) {
+          const at = (id) => result.anchors.get(id);
+          const parentOf = new Map(edges.filter((e) => e.relation === "hierarchy").map((e) => [e.target, e.source]));
+          const byParentLevel = new Map();
+          parentOf.forEach((parent, child) => {
+            const outward = (id) => Math.abs(at(id).x - at(`page:${PAGE}`).x);
+            if (outward(child) <= outward(parent)) fail(`${label}: ${child} is not further out than its parent`);
+            const key = `${result.levels.get(child)}|${sideOf(result, child)}`;
+            if (!byParentLevel.has(key)) byParentLevel.set(key, []);
+            byParentLevel.get(key).push({ child, parent });
+          });
+          byParentLevel.forEach((pairs) => {
+            pairs.sort((a, b) => at(a.child).y - at(b.child).y);
+            for (let i = 1; i < pairs.length; i += 1) {
+              if (at(pairs[i].parent).y < at(pairs[i - 1].parent).y - 0.5) {
+                fail(`${label}: ${pairs[i].child} sits below ${pairs[i - 1].child} but its parent is above`);
+              }
+            }
+          });
+        }
+
+        // A page like a typical module: 4 · 9 · 8, plus two nodes shown only on hover.
+        const small = buildPage([4, 9, 8]);
+        small.nodes.push({ id: "kw:hidden", type: "keyword", label: "hidden item" });
+        small.nodes.push({ id: "page:guide/b/", type: "page", label: "Guide B" });
+        small.edges.push({ source: small.levelIds[1][0], target: "kw:hidden", relation: "sibling" });
+        small.edges.push({ source: "page:guide/b/", target: "kw:hidden", relation: "page" });
+        const visibleSmall = new Set(small.nodes.map((n) => n.id).filter((id) => id !== "kw:hidden" && id !== "page:guide/b/"));
+        const smallResult = layout(small.nodes, small.edges, 948, 594, PAGE, options(visibleSmall));
+        checkColumns(smallResult, small.nodes.filter((n) => visibleSmall.has(n.id)), small.levelIds, "small");
+        checkOrder(smallResult, small.edges, "small");
+        const smallPage = smallResult.anchors.get(`page:${PAGE}`);
+        const smallKeywords = small.nodes.filter((n) => visibleSmall.has(n.id) && n.type === "keyword");
+        if (!smallKeywords.every((n) => smallResult.anchors.get(n.id).x > smallPage.x)) {
+          fail("small page should read left to right from the page node");
+        }
+        if (smallResult.levels.has("kw:hidden")) fail("hidden node took a column slot");
+        if (!smallResult.anchors.get("kw:hidden")) fail("hidden node has no parking place");
+
+        // The small sidebar preview lays the page out exactly as the modal would (same box,
+        // spacing, fonts and node sizes) and only shrinks it, so the two look alike. The modal's
+        // graph area is estimated from the viewport; these sizes were measured in a browser.
+        const modalBox = win.Knotis.layouts.pageModalBox;
+        if (typeof modalBox !== "function") fail("Knotis.layouts.pageModalBox missing");
+        [[1280, 1180, 1185, 961], [1760, 1000, 1640, 794]].forEach(([vw, vh, gw, gh]) => {
+          const box = modalBox(vw, vh);
+          if (Math.abs(box.width - gw) > 0.03 * gw || Math.abs(box.height - gh) > 0.03 * gh) {
+            fail(`modal box for ${vw}x${vh} should be about ${gw}x${gh}, got ${box.width}x${box.height}`);
+          }
+        });
+        if (win.Knotis.layouts.pagePreviewSpacing) fail("the preview should use the modal's spacing, not its own");
+        // The renderer measures drawn label widths; the per-character guess is wider than most
+        // text, so measured columns sit closer and the page fits larger. A measurer that gives
+        // no number falls back to the guess.
+        const measureText = (text) => String(text).length * FONT * 0.5;
+        // A tall box, so width is what limits the fit.
+        const guessedTall = layout(small.nodes, small.edges, 700, 1400, PAGE, options(visibleSmall));
+        const measuredResult = layout(small.nodes, small.edges, 700, 1400, PAGE, { ...options(visibleSmall), measureText });
+        checkNoOverlap(measuredResult, small.nodes.filter((n) => visibleSmall.has(n.id)), "measured");
+        checkOrder(measuredResult, small.edges.filter((e) => visibleSmall.has(e.source) && visibleSmall.has(e.target)), "measured");
+        if (!(measuredResult.fitScale > 1.05 * guessedTall.fitScale)) {
+          fail(`measured labels should fit larger: ${measuredResult.fitScale} vs ${guessedTall.fitScale}`);
+        }
+        // When width limits the fit, rows spread into the spare height (never closer together),
+        // so the graph fills the window instead of a band across its middle.
+        const ySpan = (result) => {
+          const ys = small.nodes.filter((n) => visibleSmall.has(n.id)).map((n) => result.anchors.get(n.id).y);
+          return Math.max(...ys) - Math.min(...ys);
+        };
+        const unstretched = layout(small.nodes, small.edges, 700, 1400, PAGE, { ...options(visibleSmall), measureText, maxStretchY: 1 });
+        if (!(ySpan(measuredResult) > 1.2 * ySpan(unstretched))) {
+          fail(`spare height should spread the rows: ${ySpan(measuredResult)} vs ${ySpan(unstretched)}`);
+        }
+        if (Math.abs(measuredResult.fitScale - unstretched.fitScale) > 1e-9) fail("spreading rows must not change the fit");
+        const brokenMeasure = layout(small.nodes, small.edges, 700, 1400, PAGE, { ...options(visibleSmall), measureText: () => NaN });
+        if (Math.abs(brokenMeasure.fitScale - guessedTall.fitScale) > 1e-9) {
+          fail(`a measurer without numbers should fall back to the guess: ${brokenMeasure.fitScale} vs ${guessedTall.fitScale}`);
+        }
+
+        // A large page: 9 · 20 · 33 · 15 · 4 is too tall for one side, so it splits left and right.
+        const large = buildPage([9, 20, 33, 15, 4]);
+        const largeResult = layout(large.nodes, large.edges, 948, 594, PAGE, options(null));
+        checkColumns(largeResult, large.nodes, large.levelIds, "large");
+        checkOrder(largeResult, large.edges, "large");
+        const rootSides = large.levelIds[0].map((id) => sideOf(largeResult, id));
+        if (!rootSides.includes(-1) || !rootSides.includes(1)) fail("large page should use both sides: " + rootSides);
+        const counts = [-1, 1].map((side) => large.nodes.filter((n) => n.type === "keyword" && sideOf(largeResult, n.id) === side).length);
+        if (Math.max(...counts) > 2 * Math.min(...counts)) fail(`large sides unbalanced: ${counts}`);
+
+        // A bushy page, shaped like a long reference page: many concepts with a few leaves each,
+        // and one deep branch. Straight columns are far too tall; leaf runs wrap into short
+        // curved columns in the empty space of the deeper columns, so the page shows larger.
+        const bushy = { nodes: [{ id: `page:${PAGE}`, type: "page", label: "Guide A" }], edges: [] };
+        const hier = (source, target) => bushy.edges.push({ source, target, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+        for (let r = 0; r < 10; r += 1) {
+          const root = `kw:root ${String(r).padStart(2, "0")}`;
+          bushy.nodes.push({ id: root, type: "keyword", label: `root ${r} word0 word1` });
+          bushy.edges.push({ source: `page:${PAGE}`, target: root, relation: "page" });
+          for (let c = 0; c < 5; c += 1) {
+            const leaf = `kw:leaf ${r}-${c}`;
+            bushy.nodes.push({ id: leaf, type: "keyword", label: `leaf ${r} ${c} word0 word1` });
+            hier(root, leaf);
+          }
+        }
+        let chainParent = "kw:root 00";
+        for (let d = 0; d < 4; d += 1) {
+          const id = `kw:deep ${d}`;
+          bushy.nodes.push({ id, type: "keyword", label: `deep ${d} word0 word1` });
+          hier(chainParent, id);
+          chainParent = id;
+        }
+        const bushyResult = layout(bushy.nodes, bushy.edges, 1690, 820, PAGE, options(null));
+        const bushyStraight = layout(bushy.nodes, bushy.edges, 1690, 820, PAGE, { ...options(null), packLeaves: false });
+        checkColumns(bushyResult, bushy.nodes, [], "bushy");
+        checkOrder(bushyResult, bushy.edges, "bushy");
+        if (!bushyResult.packed) fail("bushy page should wrap its leaf runs");
+        if (bushyStraight.packed) fail("packLeaves: false should keep one column per level");
+        if (!(bushyResult.fitScale > 1.4 * bushyStraight.fitScale)) {
+          fail(`wrapping leaf runs should let the bushy page fit much larger: ${bushyResult.fitScale} vs ${bushyStraight.fitScale}`);
+        }
+
+        // A run of leaves curves round its parent: the leaves furthest above and below it sit
+        // nearer the page node than the leaf level with it.
+        const fan = { nodes: [{ id: `page:${PAGE}`, type: "page", label: "Guide A" }, { id: "kw:hub", type: "keyword", label: "hub" }], edges: [] };
+        fan.edges.push({ source: `page:${PAGE}`, target: "kw:hub", relation: "page" });
+        for (let c = 0; c < 7; c += 1) {
+          fan.nodes.push({ id: `kw:spoke ${c}`, type: "keyword", label: `spoke ${c}` });
+          fan.edges.push({ source: "kw:hub", target: `kw:spoke ${c}`, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+        }
+        const fanResult = layout(fan.nodes, fan.edges, 1400, 900, PAGE, options(null));
+        checkColumns(fanResult, fan.nodes, [], "fan");
+        checkOrder(fanResult, fan.edges, "fan");
+        const fanX = (id) => fanResult.anchors.get(id).x - fanResult.anchors.get(`page:${PAGE}`).x;
+        if (!(fanX("kw:spoke 0") < fanX("kw:spoke 3") - 4 && fanX("kw:spoke 6") < fanX("kw:spoke 3") - 4)) {
+          fail(`leaf run should curve round its parent: ${[0, 3, 6].map((c) => fanX(`kw:spoke ${c}`).toFixed(1))}`);
+        }
+        if (fanResult.packed) fail("a page that fits easily should not wrap its leaf runs");
+
+        // Survey modes has a deep branch and three short siblings elsewhere. Packing those
+        // siblings into a near-horizontal row makes them look like a chain.
+        const survey = buildPage([2, 2, 2, 2]);
+        const branch = survey.levelIds[0][1];
+        const leaves = ["response rate", "unit nonresponse", "item nonresponse"].map(label => "kw:" + label);
+        leaves.forEach(id => {
+          survey.nodes.push({ id, type: "keyword", label: id.slice(3) });
+          survey.edges.push({ source: branch, target: id, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+        });
+        const readable = layout(survey.nodes, survey.edges, 1380, 300, PAGE, options(null));
+        const point = id => readable.anchors.get(id);
+        const start = point(branch);
+        for (const child of leaves) {
+          const dx = point(child).x - start.x, dy = point(child).y - start.y;
+          for (const other of leaves.filter(id => id !== child)) {
+            const x = point(other).x - start.x, y = point(other).y - start.y;
+            const t = Math.max(0, Math.min(1, (dx*x + dy*y) / (dx*dx + dy*dy)));
+            if (Math.hypot(x - t*dx, y - t*dy) < RADIUS + 2) fail(child + " crosses " + other);
+          }
+        }
+        // A second parent can connect two nodes in one column. Leave a clear path
+        // past the intervening circle without changing the reading order.
+        const multi = buildPage([1, 3, 3]);
+        const [first, middle, last] = multi.levelIds[1];
+        multi.edges.push({ source: first, target: last, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+        const multiResult = layout(multi.nodes, multi.edges, 1200, 660, PAGE, options(null));
+        const pos = id => multiResult.anchors.get(id);
+        if (Math.abs(pos(middle).x - pos(first).x) < RADIUS + 2) fail("extra parent crosses the middle child");
+        if (!(pos(first).y < pos(middle).y && pos(middle).y < pos(last).y)) fail("sibling order changed");
+        checkNoOverlap(multiResult, multi.nodes, "secondary parent");
+
+        // A leaf with one parent on each side sits below the page node, between its parents,
+        // instead of next to one parent with a line across the whole graph to the other.
+        const shared = buildPage([9, 20, 33, 15, 4]);
+        const sharedId = "kw:shared leaf";
+        shared.nodes.push({ id: sharedId, type: "keyword", label: "shared leaf" });
+        const firstRoot = shared.levelIds[0][0];
+        const lastRoot = shared.levelIds[0][shared.levelIds[0].length - 1];
+        shared.edges.push({ source: firstRoot, target: sharedId, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+        shared.edges.push({ source: lastRoot, target: sharedId, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } });
+        const sharedResult = layout(shared.nodes, shared.edges, 948, 594, PAGE, options(null));
+        const at = (id) => sharedResult.anchors.get(id);
+        const sharedPage = at(`page:${PAGE}`);
+        if (sideOf(sharedResult, firstRoot) === sideOf(sharedResult, lastRoot)) {
+          fail("shared test needs its two parents on opposite sides");
+        }
+        if (Math.abs(at(sharedId).x - sharedPage.x) > 1) fail(`shared leaf not centred under the page: ${at(sharedId).x} vs ${sharedPage.x}`);
+        if (at(sharedId).y - sharedPage.y < 30 + 2 * RADIUS) fail(`shared leaf overlaps the page node: ${at(sharedId).y - sharedPage.y}`);
+        checkColumns(sharedResult, shared.nodes, shared.levelIds, "shared");
+        checkOrder(sharedResult, shared.edges.filter((e) => e.target !== sharedId), "shared");
+
+        // Page order beats alphabetical order, and a concept with two parents on one side goes
+        // under the parent that comes first on the page.
+        const ordered = {
+          nodes: [
+            { id: `page:${PAGE}`, type: "page", label: "Guide A" },
+            { id: "kw:zulu root", type: "keyword", label: "zulu root" },
+            { id: "kw:alpha root", type: "keyword", label: "alpha root" },
+            { id: "kw:zulu child", type: "keyword", label: "zulu child" },
+            { id: "kw:alpha child", type: "keyword", label: "alpha child" },
+            { id: "kw:common", type: "keyword", label: "common" },
+          ],
+          edges: [
+            { source: `page:${PAGE}`, target: "kw:zulu root", relation: "page" },
+            { source: `page:${PAGE}`, target: "kw:alpha root", relation: "page" },
+            ...[["kw:zulu root", "kw:zulu child"], ["kw:alpha root", "kw:alpha child"],
+              ["kw:alpha root", "kw:common"], ["kw:zulu root", "kw:common"]]
+              .map(([source, target]) => ({ source, target, relation: "hierarchy", hierarchy_sources: { [PAGE]: { list: 1 } } })),
+          ],
+        };
+        const pageOrder = new Map(["kw:zulu root", "kw:common", "kw:zulu child", "kw:alpha root", "kw:alpha child"]
+          .map((id, index) => [id, index]));
+        const orderedResult = layout(ordered.nodes, ordered.edges, 1400, 900, PAGE, { ...options(null), orderFor: pageOrder });
+        const oy = (id) => orderedResult.anchors.get(id).y;
+        if (orderedResult.twoSided) fail("ordered test expects one side");
+        if (orderedResult.packed) fail("a page that fits easily should not wrap its leaf runs");
+        if (!(oy("kw:zulu root") < oy("kw:alpha root"))) fail("roots not in page order");
+        if (!(oy("kw:common") < oy("kw:zulu child"))) fail("children not in page order");
+        if (!(oy("kw:common") < oy("kw:alpha child") && oy("kw:common") < oy("kw:alpha root"))) {
+          fail("shared concept should sit under the parent that comes first on the page");
+        }
+
+        console.log("ok");
+        process.exit(0);
+        """
+        script = (
+            script.replace("__JSDOM__", str(jsdom))
+            .replace("__CORE__", str(ASSETS_DIR / "knotis-core.js"))
+            .replace("__GRAPH__", str(ASSETS_DIR / "knotis-graph.js"))
+        )
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_graph_edges_share_the_light_and_dark_theme_colors(self) -> None:
+        css = (ASSETS_DIR / "knotis-graph.css").read_text(encoding="utf-8")
+        colors = [line.split(":", 1)[1].strip().rstrip(";") for line in css.splitlines()
+                  if line.strip().startswith("--graph-edge-color:")]
+        self.assertEqual(colors, ["rgba(0, 0, 0, 0.15)", "rgba(255, 255, 255, 0.15)"])
+
+    def test_page_graph_square_labeled_preview_and_anchored_modal_labels(self) -> None:
+        node, jsdom = _node(), _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import assert from "node:assert/strict";
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+        const { window: win } = new JSDOM("<main class='md-content'></main>", {
+          url: "https://example.test/guide/", runScripts: "outside-only", pretendToBeVisual: true,
+        });
+        const page = "guide/";
+        const names = ["parent", "one", "two", "other"];
+        const data = {
+          nodes: [{ id: "page:guide/", type: "page", url: page, label: "Guide" },
+            ...names.map(label => ({ id: "kw:" + label, type: "keyword", label, page_count: 1, occurrence_count: 1 }))],
+          edges: [
+            ["page:guide/", "kw:parent", "page"], ["page:guide/", "kw:other", "page"],
+            ["kw:parent", "kw:one", "hierarchy"], ["kw:parent", "kw:two", "hierarchy"],
+            ["kw:other", "kw:two", "hierarchy"],
+            ["kw:one", "kw:two", "sibling"],
+          ].map(([source, target, relation]) => ({ source, target, relation, weight: 1, pages: [page] })),
+          meta: { knotis: { page_graph: { relations: { include: ["page", "hierarchy", "sibling"] } } } },
+        };
+        // The same hierarchy can be authored here and also appear in site-wide context.
+        data.edges[2].pages = ["another/"];
+        data.page_hierarchy_edges = [{ page, source: "kw:parent", target: "kw:one" }];
+        win.fetch = async () => ({ ok: true, json: async () => win.JSON.parse(JSON.stringify(data)) });
+        win.matchMedia = () => ({ matches: false, addEventListener() {} });
+        Object.defineProperty(win.SVGSVGElement.prototype, "viewBox", {
+          configurable: true, get: () => ({ baseVal: { x: 0, y: 0, width: 800, height: 600 } }),
+        });
+        win.SVGElement.prototype.getBBox = () => ({ x: -15, y: -15, width: 30, height: 30 });
+        for (const file of ["d3.min.js", "knotis-core.js", "knotis-graph.js"]) {
+          win.eval(readFileSync("__ASSETS__/" + file, "utf8"));
+        }
+        await new Promise(resolve => win.addEventListener("load", resolve, { once: true }));
+        const style = win.document.createElement("style");
+        style.textContent = readFileSync("__ASSETS__/knotis-graph.css", "utf8");
+        win.document.head.append(style);
+        const preview = win.document.createElement("div");
+        preview.id = "page-graph-container";
+        preview.className = "page-graph-container";
+        Object.defineProperties(preview, { clientWidth: { value: 120 }, clientHeight: { value: 120 } });
+        win.document.body.append(preview);
+        await win.Knotis.initPageGraph();
+        """ + PREVIEW_FIT_CHECK + """
+        const previewLabels = [...preview.querySelectorAll(".graph-label")];
+        assert.equal(previewLabels.length, data.nodes.length);
+        for (const label of previewLabels) {
+          assert.notEqual(label.getAttribute("opacity"), "0", "small preview labels must stay visible");
+        }
+        assert.equal(win.getComputedStyle(preview).aspectRatio, "1 / 1");
+
+        const drawing = el => ({
+          nodes: [...el.querySelectorAll(".graph-node")].map(n => [
+            n.__data__.id, n.querySelector(".graph-node__circle").outerHTML,
+            n.querySelector(".graph-label").outerHTML, n.querySelector(".graph-node-halo")?.outerHTML,
+          ]),
+          links: [...el.querySelectorAll(".graph-link")].map(link => [
+            link.__data__.source.id, link.__data__.target.id, link.getAttribute("stroke-width"),
+          ]),
+        });
+        const expected = drawing(preview);
+        assert.equal(expected.links.length, data.edges.length);
+        win.innerWidth = 1550;
+        preview.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter" }));
+        const get = selector => win.document.querySelector("#graph-modal " + selector);
+        const sibling = selector => [...get(".graph-modal__graph").querySelectorAll(selector)]
+          .find(e => e.__data__.relation === "sibling");
+        const wait = () => new Promise(resolve => win.setTimeout(resolve, 250));
+        await wait();
+        assert.equal(get(".graph-modal__graph").querySelectorAll(".graph-link").length,
+          data.edges.length, "each page relationship must be drawn only once");
+        checkCompactPreview(get(".graph-modal__graph"));
+        assert.deepEqual(drawing(get(".graph-modal__graph")), expected, "keep labels and relationships after resize");
+        const expandedPositions = () => [...get(".graph-modal__graph").querySelectorAll(".graph-node")]
+          .map(n => n.getAttribute("transform"));
+        const expanded = expandedPositions();
+        win.document.dispatchEvent(new win.CustomEvent("knotis:close-graph-modal"));
+        await win.Knotis.openPageGraph(page);
+        assert.deepEqual(expandedPositions(), expanded, "the page tab restores the same expanded layout");
+        const canvas = get(".graph-modal__graph > svg");
+        const labels = [...canvas.querySelectorAll(".graph-label")];
+        const placement = () => labels.map(label => [
+          label.getAttribute("x"), label.getAttribute("y"), label.getAttribute("transform"),
+          label.getAttribute("opacity"), label.getAttribute("display"),
+        ]);
+        assert.equal(labels.length, 5);
+        const initial = placement();
+        for (const direction of ["out", "in"]) {
+          const previous = canvas.firstElementChild.getAttribute("transform");
+          get(".graph-control-btn--zoom-" + direction).click();
+          await wait();
+          assert.notEqual(canvas.firstElementChild.getAttribute("transform"), previous);
+          assert.deepEqual(placement(), initial, "zoom must only transform the canvas");
+        }
+        assert.equal(get(".graph-modal__header select"), null);
+        assert.equal(get(".graph-modal__header input"), null);
+        assert.equal(canvas.querySelectorAll(".graph-link[stroke-dasharray]").length, 0);
+        assert.equal(sibling(".graph-link").style.visibility, "visible");
+        assert.equal(sibling(".graph-link-hit").getAttribute("pointer-events"), "all");
+        get(".graph-text-control").click();
+        win.document.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape" }));
+        assert.ok(get(".graph-modal__graph"));
+        assert.ok(!win.document.querySelector("#graph-text-modal"));
+        win.close();
+        """
+        script = script.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+    def test_concept_graph_layout_keeps_children_beside_their_parent(self) -> None:
+        # Each concept-graph column is ordered by where its parents sit, so a concept's children
+        # stay together beside it. Alphabetical order interleaved two parents' children, crossed
+        # their lines, and the forces then pushed labels onto each other.
+        node = _node()
+        jsdom = _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+
+        const fail = (message) => { console.error(message); process.exit(1); };
+        const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>", {
+          pretendToBeVisual: true, runScripts: "outside-only", url: "https://example.test/guide/a/",
+        });
+        const win = dom.window;
+        win.requestAnimationFrame = (callback) => win.setTimeout(callback, 0);
+        win.fetch = async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => "" });
+        win.matchMedia = win.matchMedia || (() => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+        win.console.warn = () => {};
+        win.eval(readFileSync("__CORE__", "utf8"));
+        win.eval(readFileSync("__GRAPH__", "utf8"));
+        const layout = win.Knotis?.layouts?.conceptColumns;
+        if (typeof layout !== "function") fail("Knotis.layouts.conceptColumns missing");
+
+        // target → alpha, beta; alpha → a-zulu, b-yankee; beta → a-xray, b-whiskey. Alphabetical
+        // order would interleave: a-xray, a-zulu, b-whiskey, b-yankee.
+        const kw = (label) => ({ id: `kw:${label}`, type: "keyword", label });
+        const nodes = [
+          { id: "cat:lectures", type: "category", label: "Lectures" },
+          { id: "page:guide/a/", type: "page", label: "Guide A" },
+          kw("target"), kw("alpha"), kw("beta"), kw("a-zulu"), kw("b-yankee"), kw("a-xray"), kw("b-whiskey"),
+        ];
+        const hier = (source, target) => ({ source: `kw:${source}`, target: `kw:${target}`, relation: "hierarchy" });
+        const edges = [
+          { source: "cat:lectures", target: "page:guide/a/", relation: "nav" },
+          { source: "page:guide/a/", target: "kw:target", relation: "page" },
+          hier("target", "alpha"), hier("target", "beta"),
+          hier("alpha", "a-zulu"), hier("alpha", "b-yankee"),
+          hier("beta", "a-xray"), hier("beta", "b-whiskey"),
+        ];
+        const result = layout(nodes, edges, 1400, 900, "target");
+        const y = (label) => result.anchors.get(`kw:${label}`).y;
+        if (!(y("alpha") < y("beta"))) fail("parents should keep alphabetical order");
+        const alphaKids = [y("a-zulu"), y("b-yankee")];
+        const betaKids = [y("a-xray"), y("b-whiskey")];
+        if (!(Math.max(...alphaKids) < Math.min(...betaKids))) {
+          fail(`children should sit beside their own parent: alpha ${alphaKids}, beta ${betaKids}`);
+        }
+        // Within one parent, siblings stay alphabetical.
+        if (!(y("a-zulu") < y("b-yankee") && y("a-xray") < y("b-whiskey"))) fail("siblings should stay alphabetical");
+        console.log("ok");
+        process.exit(0);
+        """
+        script = (
+            script.replace("__JSDOM__", str(jsdom))
+            .replace("__CORE__", str(ASSETS_DIR / "knotis-core.js"))
+            .replace("__GRAPH__", str(ASSETS_DIR / "knotis-graph.js"))
+        )
+        result = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+
+    def test_concept_graph_preview_compacts_the_expanded_layout(self) -> None:
+        node, jsdom = _node(), _jsdom_entry()
+        if node is None or jsdom is None:
+            self.skipTest("node/jsdom runtime is unavailable")
+        script = """
+        import assert from "node:assert/strict";
+        import { JSDOM } from "__JSDOM__";
+        import { readFileSync } from "node:fs";
+        const { window: win } = new JSDOM("<main></main><div id='preview'></div>", {
+          pretendToBeVisual: true, runScripts: "outside-only", url: "https://example.test/guide/",
+        });
+        const names = ["target", "alpha", "beta", "a", "b", "c", "d", "e", "f", "g"];
+        const data = {
+          nodes: [{ id: "page:guide/", type: "page", url: "guide/", label: "Guide" },
+            ...names.map(label => ({ id: "kw:" + label, type: "keyword", label, page_count: 1 }))],
+          edges: [["page:guide/", "kw:target", "page"],
+            ...names.slice(1).map((label, i) => [
+              "kw:" + (i < 2 ? "target" : i % 2 ? "alpha" : "beta"), "kw:" + label, "hierarchy",
+            ])].map(([source, target, relation]) => ({ source, target, relation, pages: ["guide/"], weight: 1 })),
+        };
+        win.fetch = async () => ({ ok: true, json: async () => win.JSON.parse(JSON.stringify(data)) });
+        win.matchMedia = () => ({ matches: false, addEventListener() {} });
+        Object.defineProperty(win.SVGSVGElement.prototype, "viewBox", {
+          get: () => ({ baseVal: { x: 0, y: 0, width: 800, height: 600 } }),
+        });
+        win.SVGElement.prototype.getBBox = function () {
+          return { x: -60, y: Number(this.getAttribute("y")), width: 120, height: 40 };
+        };
+        for (const file of ["d3.min.js", "knotis-core.js", "knotis-graph.js"]) {
+          win.eval(readFileSync("__ASSETS__/" + file, "utf8"));
+        }
+        const preview = win.document.getElementById("preview");
+        Object.defineProperties(preview, { clientWidth: { value: 300 }, clientHeight: { value: 160 } });
+        await win.Knotis.renderConceptGraphPreview(preview, "target");
+        """ + PREVIEW_FIT_CHECK + """
+        const drawing = el => ({
+          nodes: [...el.querySelectorAll(".graph-node")].map(n => [
+            n.__data__.id, n.querySelector(".graph-node__circle").getAttribute("r"),
+            n.querySelector(".graph-label").outerHTML, n.querySelector(".graph-node-halo")?.outerHTML,
+          ]),
+          edges: [...el.querySelectorAll(".graph-link")].map(e => [e.__data__.source.id, e.__data__.target.id]),
+        });
+        const initial = drawing(preview);
+        assert.equal(initial.nodes.length, data.nodes.length);
+        assert.equal(initial.edges.length, data.edges.length);
+        // Opening after a window resize must still use the arrangement the user clicked.
+        win.innerWidth = 1550;
+        preview.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter" }));
+        const modal = win.document.querySelector("#graph-modal .graph-modal__graph");
+        checkCompactPreview(modal);
+        assert.deepEqual(drawing(modal), initial);
+        const positions = el => [...el.querySelectorAll(".graph-node")].map(n => n.getAttribute("transform"));
+        const expanded = positions(modal);
+        win.document.dispatchEvent(new win.CustomEvent("knotis:close-graph-modal"));
+        win.document.dispatchEvent(new win.CustomEvent("knotis:open-concept-graph", {
+          detail: { keyword: "target", preview },
+        }));
+        await new Promise(resolve => win.setTimeout(resolve, 20));
+        assert.deepEqual(positions(win.document.querySelector("#graph-modal .graph-modal__graph")), expanded,
+          "the pane button restores the same expanded layout");
+        win.close();
+        """
+        script = script.replace("__JSDOM__", str(jsdom)).replace("__ASSETS__", str(ASSETS_DIR))
+        result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr[:1800])
 
     def test_sticky_table_header_styles_are_gated_by_root_attribute(self) -> None:
         css = (ASSETS_DIR / "knotis-content.css").read_text(encoding="utf-8")

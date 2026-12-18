@@ -1,17 +1,17 @@
-(function () {
+(function knotisGraph(currentScriptSrc) {
   "use strict";
 
   if (!window.KnotisCore) {
-    console.error("[knotis] knotis-core.js must load before knotis-graph.js");
+    waitForKnotisCore(knotisGraph, currentScriptSrc, "knotis-graph.js");
     return;
   }
   const { isPlainObject, deepClone, deepMerge, fetchJsonNoStore } = window.KnotisCore;
   const escapeGraphHtml = window.KnotisCore.escapeHtml;
 
-  const GRAPH_JSON_URL = new URL("graph.json", document.currentScript?.src || location.href).href;
+  const GRAPH_JSON_URL = new URL("graph.json", currentScriptSrc || location.href).href;
   
   
-  const D3_CDN = new URL("d3.min.js", document.currentScript?.src || location.href).href;
+  const D3_CDN = new URL("d3.min.js", currentScriptSrc || location.href).href;
 
   
   const R_PAGE_MIN = 22;
@@ -328,6 +328,18 @@
   function numberOr(value, fallback) {
     const numericValue = Number(value);
     return Number.isFinite(numericValue) ? numericValue : fallback;
+  }
+
+  // Subtract the modal border and header from the capped 94vw × 90vh panel.
+  function pageModalGraphBox(viewportWidth, viewportHeight) {
+    const vw = Number(viewportWidth) || 1280;
+    const vh = Number(viewportHeight) || 800;
+    const panelWidth = Math.min(vw * 0.94, 1700, vw - 16);
+    const panelHeight = Math.min(vh * 0.9, 1120, vh - 16);
+    return {
+      width: Math.round(Math.max(320, panelWidth - 18)),
+      height: Math.round(Math.max(240, panelHeight - 101)),
+    };
   }
 
   const SIDEBAR_GRAPH_PREVIEW_FIT = Object.freeze({
@@ -680,6 +692,563 @@
     return { levels, pageId, anchors };
   }
 
+  // Mirrors wrapText() so the layout can reserve room for labels before they are drawn.
+  function estimateWrappedLabel(label, charsPerLine, maxLines) {
+    const words = String(label || "").split(" ");
+    const lines = [];
+    let line = "";
+    for (const word of words) {
+      if ((line + " " + word).trim().length > charsPerLine && line) {
+        lines.push(line);
+        line = word;
+      } else {
+        line = line ? line + " " + word : word;
+      }
+    }
+    if (line) lines.push(line);
+    const visible = maxLines ? lines.slice(0, Math.max(1, maxLines)) : lines;
+    if (maxLines && lines.length > visible.length) {
+      visible[visible.length - 1] = `${visible[visible.length - 1].replace(/\s+$/, "")}…`;
+    }
+    return {
+      lines: Math.max(1, visible.length),
+      chars: visible.reduce((max, text) => Math.max(max, text.length), 0),
+      text: visible,
+    };
+  }
+
+  function segmentHitsCircle(a, b, p, radius) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const x = p.x - a.x, y = p.y - a.y;
+    const t = Math.max(0, Math.min(1, (x * dx + y * dy) / (dx * dx + dy * dy || 1)));
+    return (x - t * dx) ** 2 + (y - t * dy) ** 2 < radius ** 2;
+  }
+
+  function segmentHitsLabel(a, b, rect) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    if (!dx && (a.x < rect.left || a.x > rect.right)) return false;
+    const t1 = dx ? (rect.left - a.x) / dx : 0;
+    const t2 = dx ? (rect.right - a.x) / dx : 1;
+    const lo = Math.max(0, Math.min(t1, t2)), hi = Math.min(1, Math.max(t1, t2));
+    return lo <= hi && a.y + Math.max(lo * dy, hi * dy) >= rect.top
+      && a.y + Math.min(lo * dy, hi * dy) <= rect.bottom;
+  }
+
+  // Keep each concept beside its subtree and preserve the page's reading order.
+  function seedPageGraphColumnLayout(nodes, edges, width, height, currentPageUrl, options = {}) {
+    const visibleIds = options.visibleIds || null;
+    const radiusFor = options.radiusFor || ((node) => (node.type === "page" ? 30 : 18));
+    const fontSizeFor = options.fontSizeFor || (() => 13);
+    const wrapCharsFor = options.wrapCharsFor || (() => 26);
+    const maxLines = options.maxLines || 3;
+    const measureText = typeof options.measureText === "function" ? options.measureText : null;
+    // Both views must choose the same arrangement before the preview scales it down.
+    const rowGap = options.rowGap ?? 14;
+    const blockGap = options.blockGap ?? 10;
+    const columnGap = options.columnGap ?? 30;
+    const minColumnWidth = options.minColumnWidth ?? 120;
+
+    const nodeById = new Map(nodes.map((node) => [node.id, node]));
+    const pageNode = (currentPageUrl && nodeById.get(`page:${currentPageUrl}`))
+      || nodes.find((node) => node.type === "page")
+      || null;
+    const pageId = pageNode?.id || null;
+    const isVisible = (id) => !visibleIds || visibleIds.has(id);
+    const columnIds = new Set(
+      nodes.filter((node) => node.type === "keyword" && isVisible(node.id)).map((node) => node.id)
+    );
+    const labelOf = (id) => String(nodeById.get(id)?.label || id);
+    // Page order (first appearance) when the build recorded it, so the graph reads like the
+    // page and a concept with two parents goes under the one that comes first; else labels.
+    const orderFor = typeof options.orderFor?.get === "function" ? options.orderFor : new Map();
+    const rankOf = (id) => (orderFor.has(id) ? orderFor.get(id) : Number.POSITIVE_INFINITY);
+    const byPageOrder = (a, b) => (rankOf(a) - rankOf(b) || 0)
+      || labelOf(a).localeCompare(labelOf(b)) || a.localeCompare(b);
+
+    // Hierarchy authored on this page; other pages' hierarchy would reshape this page's tree.
+    const hierarchyEdges = edges.filter((edge) => edge.relation === "hierarchy"
+      && (!options.visibleEdges || options.visibleEdges.has(graphEdgeKey(edge)))
+      && columnIds.has(edgeSourceId(edge))
+      && columnIds.has(edgeTargetId(edge)));
+    const pageScoped = currentPageUrl
+      ? hierarchyEdges.filter((edge) => edge.hierarchy_sources?.[currentPageUrl])
+      : [];
+    const treeEdges = pageScoped.length ? pageScoped : hierarchyEdges;
+    const childCandidates = new Map();
+    const hasParent = new Set();
+    treeEdges.forEach((edge) => {
+      const parentId = edgeSourceId(edge);
+      const childId = edgeTargetId(edge);
+      if (parentId === childId) return;
+      if (!childCandidates.has(parentId)) childCandidates.set(parentId, []);
+      childCandidates.get(parentId).push(childId);
+      hasParent.add(childId);
+    });
+
+    let roots = [...columnIds].filter((id) => !hasParent.has(id)).sort(byPageOrder);
+    if (!roots.length && columnIds.size) roots = [...columnIds].sort(byPageOrder).slice(0, 1);
+
+    // Breadth-first, so a concept with two parents sits under the one nearer the page.
+    const levels = new Map();
+    const children = new Map();
+    const queue = roots.map((id) => ({ id, depth: 1 }));
+    roots.forEach((id) => levels.set(id, 1));
+    while (queue.length) {
+      const { id, depth } = queue.shift();
+      const kids = (childCandidates.get(id) || []).filter((childId) => !levels.has(childId)).sort(byPageOrder);
+      kids.forEach((childId) => levels.set(childId, depth + 1));
+      children.set(id, kids);
+      kids.forEach((childId) => queue.push({ id: childId, depth: depth + 1 }));
+    }
+    // Cycles can leave concepts unreached; they become roots of their own.
+    [...columnIds].sort(byPageOrder).forEach((id) => {
+      if (levels.has(id)) return;
+      roots.push(id);
+      levels.set(id, 1);
+      const stack = [{ id, depth: 1 }];
+      while (stack.length) {
+        const { id: current, depth } = stack.pop();
+        const kids = (childCandidates.get(current) || []).filter((childId) => !levels.has(childId)).sort(byPageOrder);
+        kids.forEach((childId) => levels.set(childId, depth + 1));
+        children.set(current, kids);
+        kids.forEach((childId) => stack.push({ id: childId, depth: depth + 1 }));
+      }
+    });
+    if (pageId) levels.set(pageId, 0);
+
+    const primaryParent = new Map();
+    children.forEach((ids, parent) => ids.forEach(id => primaryParent.set(id, parent)));
+
+    const metrics = new Map();
+    // The per-character guess is safe for wide letters but about a fifth wider than most
+    // text, which spread the columns; the renderer passes a measurer for drawn widths.
+    function labelWidth(node, wrapped, fontSize) {
+      const guess = wrapped.chars * fontSize * 0.56;
+      if (!measureText) return guess;
+      let widest = 0;
+      for (const line of wrapped.text) {
+        const lineWidth = measureText(line, node);
+        if (!Number.isFinite(lineWidth) || lineWidth <= 0) return guess;
+        widest = Math.max(widest, lineWidth);
+      }
+      return widest;
+    }
+
+    function measure(id) {
+      if (metrics.has(id)) return metrics.get(id);
+      const node = nodeById.get(id);
+      const r = radiusFor(node);
+      const fontSize = fontSizeFor(node);
+      const wrapped = estimateWrappedLabel(labelOf(id), wrapCharsFor(node), maxLines);
+      // Labels hang below the circle: first line at 0.8em, each further line 1.08em.
+      const labelHeight = fontSize * (0.8 + 1.08 * (wrapped.lines - 1) + 0.35);
+      const result = {
+        r,
+        above: r,
+        below: r + 4 + labelHeight,
+        width: Math.max(2 * r, labelWidth(node, wrapped, fontSize)),
+      };
+      metrics.set(id, result);
+      return result;
+    }
+
+
+    const maxLevel = Math.max(1, ...[...columnIds].map((id) => levels.get(id) || 1));
+    const levelWidth = [];
+    for (let level = 1; level <= maxLevel; level += 1) {
+      const ids = [...columnIds].filter((id) => levels.get(id) === level);
+      levelWidth[level] = Math.max(minColumnWidth, ...ids.map((id) => measure(id).width));
+    }
+    const pageWidth = pageId ? measure(pageId).width : 0;
+    const rowOf = (id) => measure(id).above + measure(id).below + rowGap;
+
+    const parentsOf = new Map();
+    childCandidates.forEach((kids, parentId) => {
+      kids.forEach((childId) => {
+        if (!parentsOf.has(childId)) parentsOf.set(childId, new Set());
+        parentsOf.get(childId).add(parentId);
+      });
+    });
+    // A leaf whose parents sit on opposite sides would otherwise hang beside one parent with a
+    // line across the whole graph to the other; it goes below the page node, between them.
+    function sharedLeavesFor(groups) {
+      const sideByTree = new Map();
+      groups.forEach(({ ids, side }) => {
+        const stack = [...ids];
+        while (stack.length) {
+          const id = stack.pop();
+          if (sideByTree.has(id)) continue;
+          sideByTree.set(id, side);
+          (children.get(id) || []).forEach((childId) => stack.push(childId));
+        }
+      });
+      return [...columnIds].sort(byPageOrder).filter((id) => {
+        if ((children.get(id) || []).length) return false;
+        const parentSides = new Set([...(parentsOf.get(id) || [])].map((parentId) => sideByTree.get(parentId)));
+        return parentSides.has(1) && parentSides.has(-1);
+      });
+    }
+
+    const boxOf = (id, x, y) => {
+      const own = measure(id);
+      return { left: x - own.width / 2, right: x + own.width / 2, top: y - own.above, bottom: y + own.below };
+    };
+    const boxesMeet = (a, b) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1;
+    function hasOverlap(boxes) {
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          if (boxesMeet(boxes[i], boxes[j])) return true;
+        }
+      }
+      return false;
+    }
+    const fitPadX = options.fitPadX ?? Math.max(44, width * 0.06);
+    const fitPadY = options.fitPadY ?? Math.max(48, height * 0.07);
+
+    // Lays the tree out with the page node at (0, 0): one column per level, each concept in a
+    // block tall enough for its subtree. Consecutive leaf children of one concept form a run.
+    // A long run can use the next column, leaving a gap between the two nearest leaves
+    // for links to the middle children. Every run then curves round its parent: leaves further
+    // above or below the parent sit nearer the page, so the run reads as an arc around it.
+    function plan(twoSided, pack) {
+      let sharedSet = new Set();
+      const kidsOf = (id) => (children.get(id) || []).filter((childId) => !sharedSet.has(childId));
+      const isLeaf = (id) => !kidsOf(id).length;
+
+      // Children as items: an inner concept, or a run of consecutive leaves split into columns.
+      let itemsOf = new Map();
+      const runColumns = (parentId, leaves) => {
+        if (!pack || leaves.length < 5 || levels.get(parentId) + 2 > maxLevel) return [leaves];
+        return [[leaves[0], leaves[leaves.length - 1]], leaves.slice(1, -1)];
+      };
+      const collectItems = (id) => {
+        const items = [];
+        let run = [];
+        const flush = () => {
+          if (run.length) items.push({ run: runColumns(id, run) });
+          run = [];
+        };
+        kidsOf(id).forEach((childId) => {
+          if (isLeaf(childId)) {
+            run.push(childId);
+          } else {
+            flush();
+            items.push({ inner: childId });
+            collectItems(childId);
+          }
+        });
+        flush();
+        itemsOf.set(id, items);
+      };
+
+      const runHeight = (run) => Math.max(...run.map(column =>
+        column.reduce((sum, id) => sum + rowOf(id), 0)
+      ));
+      let blocks = new Map();
+      const sizeOf = (id) => {
+        const items = itemsOf.get(id) || [];
+        const inside = items.reduce((sum, item) => sum + (item.inner ? sizeOf(item.inner) : runHeight(item.run)), 0);
+        const total = Math.max(rowOf(id), inside);
+        blocks.set(id, total);
+        return total;
+      };
+      const build = () => {
+        itemsOf = new Map();
+        blocks = new Map();
+        roots.forEach(collectItems);
+        roots.forEach(sizeOf);
+      };
+      build();
+      const sideHeight = (ids) => ids.reduce((sum, id) => sum + blocks.get(id), 0) + Math.max(0, ids.length - 1) * blockGap;
+
+      // Split the roots, in order, where the two sides are closest in height.
+      let cut = roots.length;
+      if (twoSided) {
+        let best = Infinity;
+        for (let i = 1; i < roots.length; i += 1) {
+          const diff = Math.abs(sideHeight(roots.slice(0, i)) - sideHeight(roots.slice(i)));
+          if (diff < best) {
+            best = diff;
+            cut = i;
+          }
+        }
+      }
+      const groups = twoSided
+        ? [{ ids: roots.slice(0, cut), side: 1 }, { ids: roots.slice(cut), side: -1 }]
+        : [{ ids: roots, side: 1 }];
+      const shared = twoSided ? sharedLeavesFor(groups) : [];
+      if (shared.length) {
+        sharedSet = new Set(shared);
+        build();
+      }
+
+      // Column widths count the leaves a run puts into deeper columns.
+      const widths = levelWidth.slice();
+      itemsOf.forEach((items, parentId) => {
+        items.forEach((item) => {
+          (item.run || []).forEach((column, j) => {
+            const level = levels.get(parentId) + 1 + j;
+            column.forEach((id) => { widths[level] = Math.max(widths[level] || minColumnWidth, measure(id).width); });
+          });
+        });
+      });
+      const offsets = [0];
+      const centreWidth = Math.max(pageWidth, 0, ...shared.map((id) => measure(id).width));
+      for (let level = 1; level < Math.max(maxLevel + 1, widths.length); level += 1) {
+        const previous = level === 1 ? centreWidth : (widths[level - 1] || minColumnWidth);
+        offsets[level] = offsets[level - 1] + (previous + (widths[level] || minColumnWidth)) / 2 + columnGap;
+      }
+
+
+      const position = new Map();
+      const runs = [];
+      const placeNode = (id, top, side) => {
+        const total = blocks.get(id);
+        const items = itemsOf.get(id) || [];
+        const itemHeight = (item) => (item.inner ? blocks.get(item.inner) : runHeight(item.run));
+        const inside = items.reduce((sum, item) => sum + itemHeight(item), 0);
+        let cursor = top + (total - inside) / 2;
+        const spans = items.map((item) => {
+          if (item.inner) {
+            const y = placeNode(item.inner, cursor, side);
+            cursor += blocks.get(item.inner);
+            return [y, y];
+          }
+          const height = runHeight(item.run);
+          const ys = [];
+          item.run.forEach((column, j) => {
+            let y = cursor;
+            column.forEach((leafId, index) => {
+              if (item.run.length > 1 && j === 0 && index === 1) y = cursor + height - rowOf(leafId);
+              const own = measure(leafId);
+              const leafY = y + rowGap / 2 + own.above;
+              position.set(leafId, { x: side * offsets[levels.get(id) + 1 + j], y: leafY, side });
+              ys.push(leafY);
+              y += rowOf(leafId);
+            });
+          });
+          runs.push({ parentId: id, leaves: item.run.flat(), side, columns: item.run.length });
+          cursor += height;
+          return [Math.min(...ys), Math.max(...ys)];
+        });
+        const own = measure(id);
+        const minY = top + own.above + rowGap / 2;
+        const maxY = top + total - own.below - rowGap / 2;
+        const preferred = spans.length
+          ? (spans[0][0] + spans[spans.length - 1][1]) / 2
+          : top + rowGap / 2 + own.above + (total - rowGap - own.above - own.below) / 2;
+        const y = Math.max(minY, Math.min(maxY, preferred));
+        position.set(id, { x: side * offsets[levels.get(id)], y, side });
+        return y;
+      };
+      groups.forEach(({ ids, side }) => {
+        const sideTotal = ids.reduce((sum, id) => sum + blocks.get(id), 0) + Math.max(0, ids.length - 1) * blockGap;
+        let cursor = -sideTotal / 2;
+        ids.forEach((id) => {
+          placeNode(id, cursor, side);
+          cursor += blocks.get(id) + blockGap;
+        });
+      });
+      if (pageId) position.set(pageId, { x: 0, y: 0, side: 0 });
+      let sharedCursor = (pageId ? measure(pageId).below : 0) + rowGap;
+      shared.forEach((id) => {
+        const own = measure(id);
+        position.set(id, { x: 0, y: sharedCursor + own.above, side: 0 });
+        sharedCursor += own.above + own.below + rowGap;
+      });
+
+      // Curve each run round its parent, as far as it stays clear of every other box.
+      const straightX = new Map([...position].map(([id, at]) => [id, at.x]));
+      const curveRuns = (amount) => {
+        runs.forEach(({ parentId, leaves, side }) => {
+          const parentY = position.get(parentId).y;
+          const reach = Math.max(1, ...leaves.map((id) => Math.abs(position.get(id).y - parentY)));
+          const level = levels.get(parentId);
+          const maxShift = amount * Math.min(0.5 * (offsets[level + 1] - offsets[level]), 0.35 * reach);
+          leaves.forEach((id) => {
+            const dy = (position.get(id).y - parentY) / reach;
+            position.get(id).x = straightX.get(id) - side * maxShift * dy * dy;
+          });
+        });
+      };
+      const allBoxes = () => [...position].map(([id, at]) => boxOf(id, at.x, at.y));
+      for (const amount of [1, 0.5, 0]) {
+        curveRuns(amount);
+        if (amount === 0 || !hasOverlap(allBoxes())) break;
+      }
+
+      const boxes = allBoxes();
+      const bounds = {
+        left: Math.min(...boxes.map((b) => b.left)),
+        right: Math.max(...boxes.map((b) => b.right)),
+        top: Math.min(...boxes.map((b) => b.top)),
+        bottom: Math.max(...boxes.map((b) => b.bottom)),
+      };
+      const fitScale = Math.min(
+        width / (bounds.right - bounds.left + fitPadX),
+        height / (bounds.bottom - bounds.top + fitPadY)
+      );
+      const packed = runs.some((run) => run.columns > 1);
+      return { placed: position, bounds, fitScale, twoSided, packed, widths };
+    }
+
+    // A line behind another circle suggests a false parent. Score the final geometry,
+    // including spare-height stretching, before choosing a split or a packed fan.
+    const links = edges.filter(e => (e.relation === "page" || e.relation === "hierarchy")
+      && (!options.visibleEdges || options.visibleEdges.has(graphEdgeKey(e))));
+    function score(candidate) {
+      const { placed, fitScale, bounds } = candidate;
+      const stretch = Math.max(1, Math.min(options.maxStretchY ?? 1.35,
+        (height / fitScale - fitPadY) / Math.max(1, bounds.bottom - bounds.top)));
+      // Tall pages often have empty space on both sides. Spread the columns into
+      // that room so the inner branches fan out sooner and leave space for labels.
+      const spread = Math.max(1, Math.min(2.4,
+        (width / fitScale - fitPadX) / Math.max(1, bounds.right - bounds.left)));
+      if (spread > 1.001) {
+        placed.forEach(at => { at.x *= spread; });
+        const boxes = [...placed].map(([id, at]) => boxOf(id, at.x, at.y));
+        bounds.left = Math.min(...boxes.map(box => box.left));
+        bounds.right = Math.max(...boxes.map(box => box.right));
+      }
+      if (stretch > 1.001) {
+        placed.forEach(at => { at.y *= stretch; });
+        const boxes = [...placed].map(([id, at]) => boxOf(id, at.x, at.y));
+        bounds.top = Math.min(...boxes.map(box => box.top));
+        bounds.bottom = Math.max(...boxes.map(box => box.bottom));
+      }
+      const segments = [];
+      let blocked = 0, crossings = 0, closeAngles = 0;
+      const cross = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+      for (const edge of links) {
+        const a = placed.get(edgeSourceId(edge)), b = placed.get(edgeTargetId(edge));
+        if (!a || !b || a === b) continue;
+        const dx = b.x - a.x, dy = b.y - a.y;
+        for (const [id, p] of placed) {
+          if (p === a || p === b) continue;
+          const m = measure(id);
+          if (segmentHitsCircle(a, b, p, m.r + 2)) {
+            blocked += 2;
+            continue;
+          }
+          if (segmentHitsLabel(a, b, {
+            left: p.x - m.width / 2, right: p.x + m.width / 2,
+            top: p.y + m.r + 3, bottom: p.y + m.below,
+          })) blocked++;
+        }
+        for (const [c, d] of segments) {
+          if (a === c || b === d) {
+            // Nearly parallel branches merge visually even if their centres never cross.
+            const dot = dx * (d.x - c.x) + dy * (d.y - c.y);
+            if (dot > 0 && Math.abs(dx * (d.y - c.y) - dy * (d.x - c.x)) < 0.10 * dot) closeAngles++;
+          } else if (cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0) {
+            crossings++;
+          }
+        }
+        segments.push([a, b]);
+      }
+      // Normalize by edge count so one difficult shared parent cannot shrink a whole page.
+      const cost = (blocked * 2 + crossings + closeAngles * 0.5) / Math.max(1, segments.length);
+      candidate.score = Math.min(1, fitScale) / (1 + cost);
+      candidate.blocked = blocked;
+      candidate.segments = segments;
+      return candidate;
+    }
+    const better = (a, b) => b.score > a.score * 1.05 ? b : a;
+    const canPack = options.packLeaves !== false;
+    let chosen = score(plan(false, false));
+    // Keep a full-size, unobstructed page in reading order even if an extra parent
+    // introduces a crossing. Splitting that small tree would move its shared leaves.
+    if (roots.length > 1 && (chosen.fitScale < 1 || chosen.blocked)) {
+      chosen = better(chosen, score(plan(true, false)));
+    }
+    if (canPack && [...children.values()].some(ids => ids.length >= 5)) {
+      for (const split of roots.length > 1 ? [false, true] : [false]) {
+        const packed = plan(split, true);
+        if (packed.packed) chosen = better(chosen, score(packed));
+      }
+    }
+    const useTwoSides = chosen.twoSided;
+    const levelWidthUsed = chosen.widths;
+
+    // A shared parent can still send a straight link down the middle of a column.
+    // Move only the obstructing circle, keeping its row, side and all label clearances.
+    const { placed, segments } = chosen;
+    const obstructed = (id, p) => segments.some(([a, b]) =>
+      a !== p && b !== p && segmentHitsCircle(a, b, p, measure(id).r + 2));
+    for (const [id, p] of placed) {
+      if (!p.side || !obstructed(id, p)) continue;
+      const original = p.x;
+      const incident = segments.filter(([a, b]) => a === p || b === p);
+      for (const step of [1.5, -1.5, 2.5, -2.5, 4, -4]) {
+        p.x = original + p.side * step * measure(id).r;
+        const box = boxOf(id, p.x, p.y);
+        const parent = placed.get(primaryParent.get(id));
+        if (box.left >= chosen.bounds.left && box.right <= chosen.bounds.right
+            && p.x * p.side > (parent ? Math.abs(parent.x) : 0)
+            && (children.get(id) || []).every(child => Math.abs(placed.get(child).x) > Math.abs(p.x))
+            && !obstructed(id, p) && ![...placed].some(([other, q]) => q !== p && (
+              boxesMeet(box, boxOf(other, q.x, q.y))
+              || incident.some(([a, b]) => a !== q && b !== q && segmentHitsCircle(a, b, q, measure(other).r + 2))
+            ))) break;
+        p.x = original;
+      }
+    }
+
+    const shiftX = width / 2 - (chosen.bounds.left + chosen.bounds.right) / 2;
+    const shiftY = height / 2 - (chosen.bounds.top + chosen.bounds.bottom) / 2;
+    const pageX = shiftX;
+    const centerY = shiftY;
+    const anchors = new Map();
+    const sideOf = new Map();
+    chosen.placed.forEach((at, id) => {
+      anchors.set(id, { x: at.x + shiftX, y: at.y + shiftY });
+      if (at.side) sideOf.set(id, at.side);
+    });
+    const sideWidth = chosen.bounds.right;
+
+
+    // Nodes shown only on hover wait beside a related concept, outside the column slots.
+    const neighbors = new Map();
+    edges.forEach((edge) => {
+      const a = edgeSourceId(edge);
+      const b = edgeTargetId(edge);
+      if (!neighbors.has(a)) neighbors.set(a, []);
+      if (!neighbors.has(b)) neighbors.set(b, []);
+      neighbors.get(a).push(b);
+      neighbors.get(b).push(a);
+    });
+    const parkedPerAnchor = new Map();
+    const farX = pageX + (useTwoSides ? 0 : sideWidth + columnGap);
+    let farIndex = 0;
+    nodes.forEach((node) => {
+      if (anchors.has(node.id)) return;
+      const host = (neighbors.get(node.id) || []).find((id) => columnIds.has(id) && anchors.has(id));
+      if (host) {
+        const count = parkedPerAnchor.get(host) || 0;
+        parkedPerAnchor.set(host, count + 1);
+        const hostAnchor = anchors.get(host);
+        const side = sideOf.get(host) || 1;
+        anchors.set(node.id, {
+          x: hostAnchor.x + side * ((levelWidthUsed[levels.get(host)] || minColumnWidth) / 2 + columnGap / 2),
+          y: hostAnchor.y + count * 24,
+        });
+      } else {
+        anchors.set(node.id, { x: farX, y: centerY + farIndex * 28 });
+        farIndex += 1;
+      }
+    });
+
+    nodes.forEach((node) => {
+      const anchor = anchors.get(node.id);
+      node.x = anchor.x;
+      node.y = anchor.y;
+    });
+    return {
+      levels, pageId, anchors, columns: true, twoSided: useTwoSides,
+      packed: chosen.packed, fitScale: chosen.fitScale,
+    };
+  }
+
   function seedConceptGraphLayout(nodes, edges, width, height, conceptKeyword, layoutOptions = {}) {
     const teachingPathMode = layoutOptions.teachingPathMode !== false;
     const targetLabel = String(conceptKeyword || "").trim().toLowerCase();
@@ -821,6 +1390,18 @@
     const stepX = orderedLevels.length > 1 ? (maxX - minX) / (orderedLevels.length - 1) : 0;
     const centerY = height / 2;
 
+    // Children follow their parents: in each column, the concepts that have a hierarchy
+    // parent in an earlier column are reordered by their parents' mean height, within the
+    // slots they already held, so a concept's children stay together beside it. Plain
+    // alphabetical order interleaved two parents' children, crossed their lines, and the
+    // forces then pushed labels onto each other. Every other node keeps its slot.
+    const parentMeanY = (node, level) => {
+      const ys = [...(parents.get(node.id) || [])]
+        .filter((id) => (levels.get(id) ?? 1) < level && anchors.has(id))
+        .map((id) => anchors.get(id).y);
+      return ys.length ? ys.reduce((sum, value) => sum + value, 0) / ys.length : null;
+    };
+
     orderedLevels.forEach((level, levelIndex) => {
       const group = (groups.get(level) || [])
         .slice()
@@ -833,6 +1414,14 @@
           }
           return (a.label || a.id).localeCompare(b.label || b.id);
         });
+      const followers = group
+        .map((node, slot) => ({ node, slot, y: node.id === targetId ? null : parentMeanY(node, level) }))
+        .filter((entry) => entry.y !== null);
+      const slots = followers.map((entry) => entry.slot);
+      followers
+        .slice()
+        .sort((a, b) => (Math.abs(a.y - b.y) > 0.5 ? a.y - b.y : a.slot - b.slot))
+        .forEach((entry, index) => { group[slots[index]] = entry.node; });
       const x = minX + stepX * levelIndex;
       const spread = Math.min(height * 0.72, Math.max(88, group.length * 92));
       group.forEach((node, index) => {
@@ -847,6 +1436,95 @@
     });
 
     return { anchors, levels, targetId };
+  }
+
+  // The force simulation separates circles but ignores text and straight links.
+  // Use spare space along the shorter axis, then refine the settled neighbourhood
+  // locally so the columns and sibling groups remain recognizable.
+  function spaceConceptNodes(allNodes, visibleEdges, layoutBox, radiusFor, isVisible) {
+    const nodes = allNodes.filter(isVisible);
+    if (nodes.length < 3) return;
+    function useSpareSpace() {
+      const xs = nodes.map(d => d.x), ys = nodes.map(d => d.y);
+      const spanX = Math.max(...xs) - Math.min(...xs) + 100;
+      const spanY = Math.max(...ys) - Math.min(...ys) + 100;
+      const stretch = (layoutBox.width / layoutBox.height) / (spanX / spanY);
+      const scaleX = Math.min(2, Math.max(1, stretch));
+      const scaleY = Math.min(2, Math.max(1, 1 / stretch));
+      // Hidden context should still line up when Shift reveals it.
+      for (const d of allNodes) {
+        d.x *= scaleX;
+        d.y *= scaleY;
+      }
+    }
+    useSpareSpace();
+
+    const radii = new Map(nodes.map(d => [d, radiusFor(d)]));
+    const edges = visibleEdges.filter(e => radii.has(e.source) && radii.has(e.target));
+    const cross = (a, b, c) => (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    const connected = new Map(nodes.map(d => [d, []]));
+    for (const { source, target } of edges) {
+      connected.get(source).push(target);
+      connected.get(target).push(source);
+    }
+
+    // Only edges incident to a moved node can create new crossings. Crossing
+    // a circle is worse than crossing another line. Keep the search bounded
+    // for very dense neighbourhoods.
+    function cost(d, p) {
+      const neighbours = connected.get(d);
+      const r = radii.get(d);
+      let score = 0;
+      for (const other of nodes) {
+        if (other === d) continue;
+        const gap = Math.hypot(p.x - other.x, p.y - other.y) - r - radii.get(other);
+        if (gap < 45) return Infinity;
+        if (gap < 85) score += (85 - gap) / 12;
+        for (const end of neighbours) {
+          if (end !== other && segmentHitsCircle(p, end, other, radii.get(other) + 8)) score += 15;
+        }
+      }
+      for (const { source: a, target: b } of edges) {
+        if (a === d || b === d) continue;
+        if (segmentHitsCircle(a, b, p, r + 8)) score += 15;
+        for (const end of neighbours) {
+          if (end === a || end === b) continue;
+          if (cross(p, end, a) * cross(p, end, b) < 0 && cross(a, b, p) * cross(a, b, end) < 0) score++;
+        }
+      }
+      // Keep spokes leaving the same hub distinguishable.
+      for (const end of neighbours) {
+        score += Math.hypot(p.x - end.x, p.y - end.y) / 200;
+        for (const next of connected.get(end)) {
+          if (next === d) continue;
+          const dot = (p.x - end.x) * (next.x - end.x) + (p.y - end.y) * (next.y - end.y);
+          if (dot > 0 && Math.abs(cross(end, p, next)) < dot * 0.13) score += 2;
+        }
+      }
+      return score;
+    }
+
+    const steps = edges.length > 200 ? [32] : [80, 48, 24, 12];
+    for (const step of steps) {
+      for (const d of nodes) {
+        let best = d, bestCost = cost(d, d);
+        if (!bestCost) continue;
+        for (const dx of [-step, 0, step]) {
+          for (const dy of [-step, 0, step]) {
+            if (!dx && !dy) continue;
+            const p = { x: d.x + dx, y: d.y + dy };
+            const score = cost(d, p) + Math.hypot(dx, dy) / 100;
+            if (score < bestCost) {
+              best = p;
+              bestCost = score;
+            }
+          }
+        }
+        d.x = best.x;
+        d.y = best.y;
+      }
+    }
+    useSpareSpace();
   }
 
   function seedFullGraphLayout(nodes, edges, width, height, siteCategoryAnchors = new Map()) {
@@ -1903,15 +2581,22 @@
   }
 
   function dedupeEdges(edges) {
-    const seen = new Set();
-    const deduped = [];
-    edges.forEach((edge) => {
-      const key = `${edge.relation || "other"}::${edgeSourceId(edge)}::${edgeTargetId(edge)}::${(edge.pages || []).join("|")}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      deduped.push(edge);
-    });
-    return deduped;
+    // A page-local edge and its site-wide counterpart draw the same line.
+    // Keep the page's version first and retain the other sources for Shift.
+    const unique = new Map();
+    for (const edge of edges) {
+      const key = graphEdgeKey(edge);
+      const existing = unique.get(key);
+      if (!existing) {
+        unique.set(key, edge);
+        continue;
+      }
+      existing.pages = [...new Set([...(existing.pages || []), ...(edge.pages || [])])];
+      if (edge.hierarchy_sources) {
+        existing.hierarchy_sources = { ...edge.hierarchy_sources, ...existing.hierarchy_sources };
+      }
+    }
+    return [...unique.values()];
   }
 
   function prepareExpandedPageGraph(graph, pageUrl = "") {
@@ -4244,12 +4929,12 @@
     const enableHoverFreeze = graphConfig.hover.freeze_enabled !== false && !hoverInteractionsDisabled;
     const usesConceptTeachingPath = Boolean(usesConceptGraphView && graphData?._teachingPathMode);
     const defaultVisibleNodeIds = Array.isArray(graphData?._defaultVisibleNodeIds) && (
-      isPageGraphModal || usesConceptTeachingPath
+      isPageGraph || usesConceptTeachingPath
     )
       ? new Set(graphData._defaultVisibleNodeIds)
       : null;
     const defaultVisibleEdgeKeys = Array.isArray(graphData?._defaultVisibleEdgeKeys) && (
-      isPageGraphModal || usesConceptTeachingPath
+      isPageGraph || usesConceptTeachingPath
     )
       ? new Set(graphData._defaultVisibleEdgeKeys)
       : null;
@@ -4291,6 +4976,12 @@
     const highlightLinkOpacity = clampUnitInterval(graphConfig.edges.highlight_opacity, 1);
     const width  = container.clientWidth  || 800;
     const height = container.clientHeight || 600;
+    // Lay out both previews at expanded size. The sidebar square and the pane's
+    // graph_path_size affect only the final fit.
+    const isConceptGraphModal = isConceptGraph && container.classList.contains("graph-modal__graph");
+    const layoutBox = isPageGraph || isCompactConceptPreview || isConceptGraphModal
+      ? pageModalGraphBox(window.innerWidth, window.innerHeight)
+      : { width, height };
 
     container.innerHTML = "";
 
@@ -4302,6 +4993,8 @@
     const svg = d3
       .select(container)
       .append("svg")
+      .classed("graph-page-view", isPageGraph)
+      .classed("graph-concept-view", isConceptGraph)
       .attr("width",   "100%")
       .attr("height",  "100%")
       .attr("viewBox", [0, 0, width, height])
@@ -4335,15 +5028,19 @@
       svg.transition().duration(180).call(zoomBehavior.scaleBy, factor);
     }
 
-    const pageLayout = isPageGraph
+    // The modal and the small sidebar preview both use columns, so the preview looks like the
+    // modal it opens. The column layout needs node and label sizes, so it is seeded just before
+    // the simulation starts.
+    const usesPageColumnLayout = isPageGraph;
+    let pageLayout = isPageGraph && !usesPageColumnLayout
       ? seedPageGraphLayout(nodes, edges, width, height, currentPageUrl)
       : null;
     let conceptLayout = usesConceptGraphView
-      ? seedConceptGraphLayout(nodes, edges, width, height, graphData?._conceptKeyword || highlightKw, {
+      ? seedConceptGraphLayout(nodes, edges, layoutBox.width, layoutBox.height, graphData?._conceptKeyword || highlightKw, {
           teachingPathMode: graphData?._teachingPathMode !== false,
         })
       : null;
-    const pageLevels = pageLayout?.levels || new Map();
+    let pageLevels = pageLayout?.levels || new Map();
 
     function edgeDistanceForMode(edge) {
       const relation = edge.relation || "other";
@@ -4360,11 +5057,11 @@
         return isPageGraphModal ? 122 : 110;
       }
       if (usesConceptGraphView) {
-        if (relation === "page") return isCompactConceptPreview ? 118 : 158;
-        if (relation === "hierarchy") return isCompactConceptPreview ? 98 : 136;
-        if (relation === "nav") return isCompactConceptPreview ? 96 : 128;
-        if (relation === "sibling") return isCompactConceptPreview ? 118 : 146;
-        return isCompactConceptPreview ? 104 : 132;
+        if (relation === "page") return 158;
+        if (relation === "hierarchy") return 136;
+        if (relation === "nav") return 128;
+        if (relation === "sibling") return 146;
+        return 132;
       }
       if (relation === "page") return 76;
       if (relation === "hierarchy") return 88;
@@ -4477,18 +5174,87 @@
       }
     }
 
-    function fitPageGraphView(animate = true) {
-      if (graphConfig.layout.fit_mode !== "fit") return;
-      if (!isPageGraph || !nodes.length) return;
-      if (isSidebarGraphPreview()) {
-        fitSidebarGraphPreview(animate);
-        return;
+    let expandedGeometry;
+    function getExpandedGeometry() {
+      if (expandedGeometry) return expandedGeometry;
+      expandedGeometry = new Map();
+      node.each(function (d) {
+        expandedGeometry.set(d.id, {
+          x: d.x, y: d.y,
+          label: this.querySelector(".graph-label")?.getAttribute("transform"),
+        });
+      });
+      return expandedGeometry;
+    }
+
+    function compactPreview(fitWidth, fitHeight) {
+      // Start from the expanded drawing every time so resizes cannot compound the compression.
+      const geometry = getExpandedGeometry();
+      const items = [];
+      node.each(function (d) {
+        if (!isDefaultVisibleNode(d)) return;
+        try {
+          const box = this.getBBox?.();
+          if (box?.width && box.height) items.push({ d, box, original: geometry.get(d.id) });
+        } catch (err) {
+          console.warn(new Date().toISOString(), "[DEBUG] compactPreview: cannot measure node", d.id, err);
+        }
+      });
+      if (items.length < 2 || items.length !== nodes.filter(isDefaultVisibleNode).length) return;
+      for (const { d, original } of items) {
+        d.x = original.x;
+        d.y = original.y;
       }
-      const fitWidth = container.clientWidth || width;
-      const fitHeight = container.clientHeight || height;
-      const configuredPadding = numberOr(graphConfig.layout.fit_padding, 48);
-      const paddingX = Math.max(isPageGraphModal ? 44 : 24, configuredPadding, fitWidth * (isPageGraphModal ? 0.06 : 0.04));
-      const paddingY = Math.max(isPageGraphModal ? 48 : 24, configuredPadding, fitHeight * (isPageGraphModal ? 0.07 : 0.05));
+
+      // Aim for similar coverage on both axes without stretching the circles.
+      const span = axis => {
+        const [min, max] = d3.extent(items, ({ d }) => d[axis]);
+        return max - min;
+      };
+      const horizontalSpan = span("x") / fitWidth;
+      const verticalSpan = span("y") / fitHeight;
+      const target = Math.max(horizontalSpan, verticalSpan) * 0.48;
+
+      function compress(axis, other, size, crossSize, ratio) {
+        if (!(ratio < 1)) return;
+        const groups = d3.group(items, item => item.d[axis]);
+        const placed = [];
+        for (const center of [...groups.keys()].sort((a, b) => a - b)) {
+          const group = groups.get(center);
+          let position = center * ratio;
+          // Keep aligned rows and columns together. Reserve the measured space
+          // for labels and halos only where two nodes share the same strip.
+          for (const { d, box } of group) {
+            const start = d[other] + box[other];
+            for (const prev of placed) {
+              const distance = center - prev.original[axis];
+              const end = prev.d[other] + prev.box[other];
+              const separated = start >= end + prev.box[crossSize] || end >= start + box[crossSize];
+              const clearance = separated ? 0 : prev.box[axis] + prev.box[size] - box[axis] + 5;
+              // A pre-existing overlap should never force a pair farther apart.
+              const gap = Math.min(distance, Math.max(distance * 0.2, clearance));
+              position = Math.max(position, prev.d[axis] + gap);
+            }
+          }
+          for (const item of group) item.d[axis] = position;
+          placed.push(...group);
+        }
+      }
+      compress("x", "y", "width", "height", target / horizontalSpan);
+      compress("y", "x", "height", "width", target / verticalSpan);
+      syncGraphState();
+    }
+
+    function previewFitScale(width, height, boundsWidth, boundsHeight) {
+      // SVG bounds omit strokes. Allow 1.5 graph units on each side for the
+      // widest outline and half a screen pixel for rounding at the frame.
+      return Math.min(
+        Math.max(1, width - 1) / (boundsWidth + 3),
+        Math.max(1, height - 1) / (boundsHeight + 3)
+      );
+    }
+
+    function pageFitTransform(fitWidth, fitHeight, modal) {
       const nodesToFit = defaultVisibleNodeIds
         ? nodes.filter((nodeDatum) => isDefaultVisibleNode(nodeDatum))
         : nodes;
@@ -4497,11 +5263,33 @@
       let maxX = -Infinity;
       let maxY = -Infinity;
 
+      // Column layouts are wide, and their labels reach well past the fixed padding below,
+      // so they fit to each node's drawn box, label included.
+      const drawnBoxes = usesPageColumnLayout ? new Map() : null;
+      if (drawnBoxes) {
+        node.each(function (d) {
+          try {
+            const box = this.getBBox();
+            if (box.width || box.height) drawnBoxes.set(d.id, box);
+          } catch (err) {
+            console.warn("[DEBUG] fitPageGraphView: getBBox failed for", d.id, err);
+          }
+        });
+      }
+
       nodesToFit.forEach((d) => {
         if (d.x == null || d.y == null) return;
+        const box = drawnBoxes?.get(d.id);
+        if (box) {
+          minX = Math.min(minX, d.x + box.x);
+          minY = Math.min(minY, d.y + box.y);
+          maxX = Math.max(maxX, d.x + box.x + box.width);
+          maxY = Math.max(maxY, d.y + box.y + box.height);
+          return;
+        }
         const r = kwRadius(d);
-        const labelPadX = d.type === "page" ? (isPageGraphModal ? 50 : 52) : (isPageGraphModal ? 34 : 36);
-        const labelPadY = d.type === "page" ? (isPageGraphModal ? 56 : 54) : (isPageGraphModal ? 42 : 42);
+        const labelPadX = d.type === "page" ? (modal ? 50 : 52) : (modal ? 34 : 36);
+        const labelPadY = d.type === "page" ? (modal ? 56 : 54) : 42;
         minX = Math.min(minX, d.x - r - labelPadX);
         minY = Math.min(minY, d.y - r - labelPadY);
         maxX = Math.max(maxX, d.x + r + labelPadX);
@@ -4512,31 +5300,38 @@
 
       const boundsWidth = Math.max(maxX - minX, 1);
       const boundsHeight = Math.max(maxY - minY, 1);
-      const fitScale = Math.min(
-        fitWidth / (boundsWidth + paddingX),
-        fitHeight / (boundsHeight + paddingY)
-      );
-      const spaciousCell = Math.sqrt((fitWidth * fitHeight) / Math.max(nodes.length, 1));
-      const maxAutoScale = isPageGraphModal
-        ? Math.max(1.35, Math.min(2.35, spaciousCell / 92))
-        : Math.max(1.18, Math.min(1.72, spaciousCell / 118));
-      const scale = Math.max(
-        isPageGraphModal ? 0.82 : 0.74,
-        Math.min(maxAutoScale, fitScale * (isPageGraphModal ? 0.98 : 0.96))
-      );
-      const finalScale = scale;
+      let scale;
+      if (modal) {
+        const padding = numberOr(graphConfig.layout.fit_padding, 48);
+        const fitScale = Math.min(
+          fitWidth / (boundsWidth + Math.max(44, padding, fitWidth * 0.06)),
+          fitHeight / (boundsHeight + Math.max(48, padding, fitHeight * 0.07))
+        );
+        const spaciousCell = Math.sqrt((fitWidth * fitHeight) / Math.max(nodes.length, 1));
+        const maxAutoScale = Math.max(1.35, Math.min(2.35, spaciousCell / 92));
+        scale = Math.max(usesPageColumnLayout ? 0.1 : 0.82, Math.min(maxAutoScale, fitScale * 0.98));
+      } else {
+        scale = Math.max(0.02, previewFitScale(fitWidth, fitHeight, boundsWidth, boundsHeight));
+      }
       const centerX = (minX + maxX) / 2;
       const centerY = (minY + maxY) / 2;
-      const transform = d3.zoomIdentity
+      return d3.zoomIdentity
         .translate(fitWidth / 2, fitHeight / 2)
-        .scale(finalScale)
+        .scale(scale)
         .translate(-centerX, -centerY);
+    }
 
-      if (animate) {
-        svg.transition().duration(450).call(zoomBehavior.transform, transform);
-      } else {
-        svg.call(zoomBehavior.transform, transform);
+    function fitPageGraphView() {
+      if (graphConfig.layout.fit_mode !== "fit" || !nodes.length) return;
+      if (isSidebarGraphPreview() && !usesPageColumnLayout) {
+        fitSidebarGraphPreview(false);
+        return;
       }
+      const fitWidth = container.clientWidth || width;
+      const fitHeight = container.clientHeight || height;
+      if (!isPageGraphModal) compactPreview(fitWidth, fitHeight);
+      const transform = pageFitTransform(fitWidth, fitHeight, isPageGraphModal);
+      if (transform) svg.call(zoomBehavior.transform, transform);
     }
 
     function collectVisibleConceptGraphBounds() {
@@ -4545,9 +5340,30 @@
       let maxX = -Infinity;
       let maxY = -Infinity;
 
+      // Fit each node's drawn box, so long labels at the edge are not cut off.
+      const drawnBoxes = new Map();
+      if (drawnBoxes) {
+        node.each(function (d) {
+          try {
+            const box = this.getBBox();
+            if (box.width || box.height) drawnBoxes.set(d.id, box);
+          } catch (err) {
+            console.warn("[DEBUG] collectVisibleConceptGraphBounds: getBBox failed for", d.id, err);
+          }
+        });
+      }
+
       nodes.forEach((d) => {
         if (d.x == null || d.y == null) return;
         if (activeDefaultVisibleNodeIds && !activeDefaultVisibleNodeIds.has(d.id)) return;
+        const box = drawnBoxes?.get(d.id);
+        if (box) {
+          minX = Math.min(minX, d.x + box.x);
+          minY = Math.min(minY, d.y + box.y);
+          maxX = Math.max(maxX, d.x + box.x + box.width);
+          maxY = Math.max(maxY, d.y + box.y + box.height);
+          return;
+        }
         const r = kwRadius(d);
         const boundsLabelPad = numberOr(graphConfig.layout.bounds_label_pad, 32);
         const labelPadX = d.type === "page" ? boundsLabelPad + 6 : Math.round(boundsLabelPad * 0.72);
@@ -4559,7 +5375,7 @@
       });
 
       if (!isFinite(minX) || !isFinite(minY) || !isFinite(maxX) || !isFinite(maxY)) return null;
-      return { minX, minY, maxX, maxY };
+      return { minX, minY, maxX, maxY, drawnBoxes };
     }
 
     function applyConceptGraphTransform(transform, animate = true) {
@@ -4570,35 +5386,54 @@
       }
     }
 
-    function conceptGraphFitPadding() {
-      const configuredPadding = numberOr(graphConfig.layout.fit_padding, 48);
-      return {
-        paddingX: Math.max(6, configuredPadding),
-        paddingY: Math.max(6, configuredPadding),
-      };
-    }
-
     function fitConceptGraphVisibleBounds(animate = true) {
       if (!usesConceptGraphView || !nodes.length) return;
       const fitWidth = container.clientWidth || width;
       const fitHeight = container.clientHeight || height;
-      const { paddingX, paddingY } = conceptGraphFitPadding();
+      if (isCompactConceptPreview) compactPreview(fitWidth, fitHeight);
       const bounds = collectVisibleConceptGraphBounds();
       if (!bounds) return;
 
       const boundsWidth = Math.max(bounds.maxX - bounds.minX, 1);
       const boundsHeight = Math.max(bounds.maxY - bounds.minY, 1);
-      const fitScale = Math.min(
-        fitWidth / (boundsWidth + paddingX),
-        fitHeight / (boundsHeight + paddingY)
-      );
-      const fitShrink = numberOr(graphConfig.layout.fit_shrink, 0.98);
-      const scale = Math.max(0.35, Math.min(3, fitScale * fitShrink));
+      const fitShrink = numberOr(graphConfig.layout.fit_shrink, 1);
       const centerX = (bounds.minX + bounds.maxX) / 2;
       const centerY = (bounds.minY + bounds.maxY) / 2;
+      const padding = Math.max(6, numberOr(graphConfig.layout.fit_padding, 48));
+      const fit = availableHeight => {
+        if (isCompactConceptPreview) {
+          const floor = Number.parseFloat(getComputedStyle(container).getPropertyValue("--knotis-graph-path-fit-floor"));
+          const minScale = 0.02 * (floor > 0 && floor < 1 ? floor : 1);
+          const scale = previewFitScale(fitWidth, availableHeight, boundsWidth, boundsHeight);
+          return Math.max(minScale, fitShrink * scale);
+        }
+        return Math.max(0.1, Math.min(3,
+          fitShrink * fitWidth / (boundsWidth + padding),
+          fitShrink * availableHeight / (boundsHeight + padding)
+        ));
+      };
+      let scale = fit(fitHeight);
+      let inset = 0;
+      // Reserve a row for the controls only if a node or its label would be underneath.
+      const zoomButton = container.querySelector(".graph-control-btn--zoom-in");
+      if (zoomButton) {
+        const button = zoomButton.getBoundingClientRect();
+        const frame = container.getBoundingClientRect();
+        const left = button.left - frame.left - 4, bottom = button.bottom - frame.top + 4;
+        const obscured = nodes.some(d => {
+          const box = bounds.drawnBoxes.get(d.id);
+          return box && isDefaultVisibleNode(d)
+            && fitWidth / 2 + (d.x + box.x + box.width - centerX) * scale > left
+            && fitHeight / 2 + (d.y + box.y - centerY) * scale < bottom;
+        });
+        if (obscured) {
+          inset = bottom;
+          scale = fit(fitHeight - inset);
+        }
+      }
       applyConceptGraphTransform(
         d3.zoomIdentity
-          .translate(fitWidth / 2, fitHeight / 2)
+          .translate(fitWidth / 2, (fitHeight + inset) / 2)
           .scale(scale)
           .translate(-centerX, -centerY),
         animate
@@ -4606,10 +5441,6 @@
     }
 
     function fitConceptGraphView(animate = true) {
-      if (isSidebarGraphPreview()) {
-        fitSidebarGraphPreview(animate);
-        return;
-      }
       fitConceptGraphVisibleBounds(animate);
     }
 
@@ -4969,8 +5800,8 @@
     }
 
     
-    const nodeCount = nodes.length;
-    const area      = width * height;
+    const nodeCount = isPageGraph && defaultVisibleNodeIds ? defaultVisibleNodeIds.size : nodes.length;
+    const area      = layoutBox.width * layoutBox.height;
     const cellSize  = Math.sqrt(area / Math.max(nodeCount, 1));
 
     
@@ -5001,23 +5832,92 @@
     const chargeRange = numberOr(graphConfig.physics.charge_range, 900);
     const collisionPadding = numberOr(
       graphConfig.physics.collision_padding,
-      isPageGraph ? (isPageGraphModal ? 48 : 32) : (usesConceptGraphView ? (isCompactConceptPreview ? 24 : 42) : (isSiteGraph ? 36 : 20))
+      isPageGraph ? (isPageGraphModal ? 48 : 32) : (usesConceptGraphView ? 42 : (isSiteGraph ? 36 : 20))
     );
     const centerStrength = numberOr(graphConfig.physics.center_strength, isPageGraph ? 0.08 : 0.12);
     const anchorStrengthBase = numberOr(graphConfig.physics.anchor_strength, isPageGraphModal ? 0.18 : 0.13);
     const radialStrength = numberOr(graphConfig.physics.radial_strength, isPageGraphModal ? 0.44 : 0.54);
     const alphaDecay = numberOr(graphConfig.physics.alpha_decay, isPageGraph ? 0.018 : (isSiteGraph ? 0.018 : 0.025));
 
-    
+    if (usesPageColumnLayout && !options.previewGeometry) {
+      const pageConceptOrder = (graphData?._sourceGraph?.page_concept_order
+        || graphData?.page_concept_order
+        || {})[currentPageUrl];
+      const labelProbe = createLabelProbe();
+      pageLayout = seedPageGraphColumnLayout(nodes, edges, layoutBox.width, layoutBox.height, currentPageUrl, {
+        measureText: labelProbe ? labelProbe.measure : null,
+        visibleIds: activeDefaultVisibleNodeIds,
+        visibleEdges: activeDefaultVisibleEdgeKeys,
+        orderFor: Array.isArray(pageConceptOrder)
+          ? new Map(pageConceptOrder.map((id, index) => [id, index]))
+          : null,
+        radiusFor: kwRadius,
+        fontSizeFor: labelFontSizeFor,
+        wrapCharsFor: labelWrapCharsFor,
+        maxLines: numberOr(graphConfig.labels.max_lines, 3),
+      });
+      labelProbe?.remove();
+      pageLevels = pageLayout.levels;
+    }
+
+    // Labels are drawn after the column layout is seeded, so a hidden label with the same
+    // class and style measures them first. Without text metrics (jsdom, or a hidden container
+    // that measures 0) the layout falls back to its per-character guess.
+    function createLabelProbe() {
+      try {
+        const host = svg.append("g").attr("class", "graph-node").attr("visibility", "hidden").attr("aria-hidden", "true");
+        const probe = host.append("text").attr("class", "graph-label");
+        if (typeof probe.node().getComputedTextLength !== "function") {
+          host.remove();
+          return null;
+        }
+        return {
+          measure(text, d) {
+            host.attr("class", `graph-node graph-node--${d?.type || "keyword"}`);
+            // The page label is drawn bold when it is the focal node, so it is measured bold.
+            probe
+              .attr("font-weight", d?.type === "page" ? "700" : String(numberOr(graphConfig.labels.font_weight, 400)))
+              .style("font-size", `${labelFontSizeFor(d)}px`)
+              .text(text);
+            const measured = probe.node().getComputedTextLength();
+            // + the label outline (2.4px stroke) and a little air.
+            return measured > 0 ? measured + 6 : NaN;
+          },
+          remove() {
+            host.remove();
+          },
+        };
+      } catch (err) {
+        console.warn("[DEBUG] createLabelProbe: label measuring failed; using the width guess", err);
+        return null;
+      }
+    }
+
     const simulation = d3
       .forceSimulation(nodes)
       .force("link",    d3.forceLink(edges).id((d) => d.id).distance((edge) => Math.max(linkDist, edgeDistanceForMode(edge))).strength(edgeStrengthForMode))
       .force("charge",  d3.forceManyBody().strength(chargeStr).distanceMax(chargeRange))
-      .force("center",  d3.forceCenter(width / 2, height / 2).strength(centerStrength))
+      .force("center",  d3.forceCenter(layoutBox.width / 2, layoutBox.height / 2).strength(centerStrength))
       .force("collide", d3.forceCollide((d) => kwRadius(d) + collisionPadding))
       .alphaDecay(alphaDecay);
 
-    if (isPageGraph) {
+    if (options.previewGeometry) {
+      // D3 has resolved the edge endpoints. Reuse the existing positions without settling again.
+      simulation.stop();
+    } else if (usesPageColumnLayout) {
+      // The seed already keeps labels apart, so forces only hold nodes to it and let a dragged
+      // node spring back. Charge, links and the default collision padding would undo the columns.
+      const isShown = (d) => !activeDefaultVisibleNodeIds || activeDefaultVisibleNodeIds.has(d.id);
+      simulation
+        .force("charge", null)
+        .force("center", null)
+        .force("collide", d3.forceCollide((d) => (isShown(d) ? kwRadius(d) + 4 : 0)))
+        .force("x", d3.forceX((d) => pageLayout.anchors.get(d.id)?.x ?? layoutBox.width / 2).strength(0.9))
+        .force("y", d3.forceY((d) => pageLayout.anchors.get(d.id)?.y ?? layoutBox.height / 2).strength(0.9));
+      // The layout already keeps every label clear; links pulling towards far parents would
+      // drag nodes onto their neighbours.
+      simulation.force("link").strength(0);
+    } else if (isPageGraph) {
       const anchorStrength = anchorStrengthBase;
       simulation
         .force("x", d3.forceX((d) => pageLayout?.anchors?.get(d.id)?.x ?? width / 2).strength((d) => d.type === "page" ? 0.32 : anchorStrength))
@@ -5029,12 +5929,12 @@
     } else {
       if (usesConceptGraphView && conceptLayout?.anchors?.size) {
         simulation
-          .force("concept-structure-x", d3.forceX((d) => conceptLayout.anchors.get(d.id)?.x ?? width / 2).strength((d) => {
+          .force("concept-structure-x", d3.forceX((d) => conceptLayout.anchors.get(d.id)?.x ?? layoutBox.width / 2).strength((d) => {
             if (d.id === conceptLayout.targetId) return Math.max(anchorStrengthBase, 0.58);
             if (d.type === "keyword") return anchorStrengthBase;
             return Math.max(0.01, anchorStrengthBase * 0.7);
           }))
-          .force("concept-structure-y", d3.forceY((d) => conceptLayout.anchors.get(d.id)?.y ?? height / 2).strength((d) => {
+          .force("concept-structure-y", d3.forceY((d) => conceptLayout.anchors.get(d.id)?.y ?? layoutBox.height / 2).strength((d) => {
             if (d.id === conceptLayout.targetId) return Math.max(anchorStrengthBase, 0.58);
             if (d.type === "keyword") return anchorStrengthBase;
             return Math.max(0.01, anchorStrengthBase * 0.7);
@@ -5195,8 +6095,8 @@
       if (edge.relation === "nav") return numberOr(graphConfig.edges.nav_width, 0.8);
       if (isPageGraph) return edge.relation === "hierarchy" ? 1.9 : 1.5;
       if (usesConceptGraphView) {
-        if (edge.relation === "hierarchy") return isCompactConceptPreview ? 1.7 : 2.0;
-        if (edge.relation === "page") return isCompactConceptPreview ? 1.3 : 1.6;
+        if (edge.relation === "hierarchy") return 2.0;
+        if (edge.relation === "page") return 1.6;
         if (edge.relation === "nav") return 1.2;
       }
       if (isSiteGraph) {
@@ -5297,7 +6197,7 @@
         link
           .attr("stroke", "var(--graph-edge-color, rgba(0,0,0,0.18))")
           .attr("stroke-width", baseLinkStrokeWidth)
-          .attr("opacity", baseLinkOpacity);
+          .attr("opacity", e => isDefaultVisibleEdge(e) ? baseLinkOpacity(e) : 0);
       });
 
     
@@ -5327,6 +6227,31 @@
 
     
     
+    // Shared by label drawing and the page-modal column layout, which reserves room for labels.
+    function labelFontSizeFor(d) {
+      const configuredBaseFont = d.type === "page"
+        ? numberOr(graphConfig.labels.page_font_size, graphConfig.labels.font_size)
+        : d.type === "category"
+          ? numberOr(graphConfig.labels.category_font_size, graphConfig.labels.font_size)
+          : numberOr(graphConfig.labels.font_size, 13);
+      // Page and concept previews draw the modal's layout shrunk, so they use the modal's font too.
+      if (isPageGraph || isConceptGraph) {
+        return numberOr(graphConfig.labels.modal_font_size, configuredBaseFont);
+      }
+      if (isPreviewGraph || isCompactConceptPreview) {
+        return numberOr(graphConfig.labels.preview_font_size, configuredBaseFont);
+      }
+      return configuredBaseFont;
+    }
+
+    function labelWrapCharsFor(d) {
+      const labelWrapWidth = d.type === "page"
+        ? (isPageGraph ? 32 : (isConceptGraph ? 27 : 20))
+        : (isPageGraph ? 26 : (isConceptGraph ? 24 : 18));
+      const configured = numberOr(graphConfig.labels.wrap_chars, labelWrapWidth);
+      return configured;
+    }
+
     function kwRadius(d) {
       if (d.type === "category") return configuredCategoryRadius || rPage * 1.5;
       if (d.type === "page")     return rPage;
@@ -5352,16 +6277,7 @@
     if (graphConfig.ui.show_labels) {
       node.each(function (d) {
         const r = kwRadius(d);
-        const configuredBaseFont = d.type === "page"
-          ? numberOr(graphConfig.labels.page_font_size, graphConfig.labels.font_size)
-          : d.type === "category"
-            ? numberOr(graphConfig.labels.category_font_size, graphConfig.labels.font_size)
-            : numberOr(graphConfig.labels.font_size, 13);
-        const fontSize = isPageGraphModal || (isConceptGraph && !isCompactConceptPreview)
-          ? numberOr(graphConfig.labels.modal_font_size, configuredBaseFont)
-          : isPreviewGraph || isCompactConceptPreview
-            ? numberOr(graphConfig.labels.preview_font_size, configuredBaseFont)
-            : configuredBaseFont;
+        const fontSize = labelFontSizeFor(d);
         const text = d3.select(this).append("text")
           .attr("class",          "graph-label")
           .attr("text-anchor",    "middle")
@@ -5373,13 +6289,10 @@
           text.style("paint-order", "normal").style("stroke", "none");
         }
 
-        const labelWrapWidth = d.type === "page"
-          ? (isPageGraphModal ? 32 : (isPageGraph ? 28 : (isConceptGraph ? 27 : 20)))
-          : (isPageGraphModal ? 26 : (isPageGraph ? 24 : (isCompactConceptPreview ? 22 : (isConceptGraph ? 24 : 18))));
         wrapText(
           text,
           d.label,
-          numberOr(graphConfig.labels.wrap_chars, labelWrapWidth),
+          labelWrapCharsFor(d),
           numberOr(graphConfig.labels.max_lines, 3)
         );
       });
@@ -5406,6 +6319,97 @@
         return fullSet.has(nodeDatum.id) || isDefaultVisibleNode(nodeDatum);
       }
       return isDefaultVisibleNode(nodeDatum);
+    }
+
+    // Choose each label's offset once in node coordinates. Zoom and pan only
+    // transform the parent group, even when the label leaves the viewport.
+    function placeGraphLabels(labelView = currentZoomTransform) {
+      if (!graphConfig.ui.show_labels || !nodes.length) return;
+      // Concept layout happens before fitting, in the same coordinates at every preview size.
+      const k = isConceptGraph ? 1 : labelView.k;
+      const labels = node.select("text.graph-label");
+      const dense = k * labelFontSizeFor(nodes[0]) < 12;
+      const paths = edges.filter(e => (isConceptGraph || e.relation !== "sibling") && isDefaultVisibleEdge(e));
+      const occupied = [];
+      const candidates = [];
+      labels.each(function (d) {
+        if (!shouldShowLabel(d)) return;
+        const padding = d.id === focalHaloId ? haloDiscGap : 5;
+        const r = kwRadius(d) + (isConceptGraph ? padding : 1);
+        occupied.push({ left: d.x - r, right: d.x + r, top: d.y - r, bottom: d.y + r });
+        const priority = pageLevels.get(d.id) ?? Infinity;
+        if (typeof this.getBBox !== "function") return;
+        const box = this.getBBox();
+        // Page columns reserve fallback slots. In a concept graph an unplaced
+        // label can cover the only space available for a longer one.
+        const slot = {
+          owner: d, left: d.x + box.x, top: d.y + box.y,
+          right: d.x + box.x + box.width, bottom: d.y + box.y + box.height,
+        };
+        if (!isConceptGraph) occupied.push(slot);
+        candidates.push({ d, label: this, priority, box, slot, padding });
+      });
+      const { width: w, height: h } = layoutBox;
+      // Give long labels first choice, since they have fewer places to fit.
+      candidates.sort((a, b) => isConceptGraph
+        ? b.box.height * b.box.width - a.box.height * a.box.width
+        : a.priority - b.priority);
+
+      function findSlot({ d, box, padding }, factor) {
+        const gap = kwRadius(d) + (isConceptGraph ? padding + 1 : 3 / k);
+        let rect = null, fewest = Infinity;
+        const lw = box.width * factor, lh = box.height * factor;
+        const corner = gap * 0.74;
+        const positions = [
+          [-lw / 2, gap], [-lw / 2, -gap - lh], [gap, -lh / 2], [-gap - lw, -lh / 2],
+          [-lw * 0.75, gap], [-lw * 0.25, gap], [-lw * 0.75, -gap - lh], [-lw * 0.25, -gap - lh],
+          [corner, corner], [-corner - lw, corner], [corner, -corner - lh], [-corner - lw, -corner - lh],
+        ];
+        if (isConceptGraph) {
+          positions.push([gap, -lh], [gap, 0], [-gap - lw, -lh], [-gap - lw, 0]);
+        } else if (!dense) positions.unshift([box.x, box.y]);
+        for (const [x, y] of positions) {
+          const r = { left: d.x + x, top: d.y + y, right: d.x + x + lw, bottom: d.y + y + lh };
+          if (!isConceptGraph) {
+            const right = labelView.applyX(r.right), top = labelView.applyY(r.top);
+            if (labelView.applyX(r.left) < 0 || right > w || top < 0
+                || labelView.applyY(r.bottom) > h || (top < 39 && right > w - 112)) continue;
+          }
+          if (occupied.some(b => b.owner !== d && b.left < r.right && b.right > r.left
+              && b.top < r.bottom && b.bottom > r.top)) continue;
+          let hits = 0;
+          for (const edge of paths) {
+            if (!segmentHitsLabel(edge.source, edge.target, r)) continue;
+            hits += edge.source === d || edge.target === d ? 1 : 10;
+          }
+          if (hits < fewest) {
+            rect = r;
+            fewest = hits;
+            if (!hits) break;
+          }
+        }
+        return rect;
+      }
+
+      for (const candidate of candidates) {
+        const { d, label, box, slot } = candidate;
+        // Try every side at full size before shrinking an unusually crowded label.
+        const scales = isConceptGraph ? [1, 0.9, 0.8] : [Math.max(1, 12 / (k * labelFontSizeFor(d)))];
+        let rect, factor;
+        for (factor of scales) {
+          rect = findSlot(candidate, factor);
+          if (rect) break;
+        }
+        if (isConceptGraph) occupied.push(slot);
+        if (!rect) continue;
+        const pad = isConceptGraph ? 7 : 1.5 / k;
+        slot.left = rect.left - pad;
+        slot.top = rect.top - pad;
+        slot.right = rect.right + pad;
+        slot.bottom = rect.bottom + pad;
+        const tx = rect.left - d.x - box.x * factor, ty = rect.top - d.y - box.y * factor;
+        label.setAttribute("transform", `translate(${tx},${ty}) scale(${factor})`);
+      }
     }
 
     function updateLabelHighlight(fullSet = null) {
@@ -6047,18 +7051,18 @@
     
     const baseLabelWeight = String(numberOr(graphConfig.labels.font_weight, 400));
     
-    const haloDiscGap = isCompactConceptPreview ? 9 : 20;
+    const haloDiscGap = 20;
     const FOCAL_HALO = {
       color: "var(--graph-focal-halo-color, #0197a7)",
       discOpacity: 0.12,
       ringOpacity: 0.4,
-      ringGap: isCompactConceptPreview ? 5 : 11,
+      ringGap: 11,
     };
     const HOVER_HALO = {
       color: "var(--graph-hover-halo-color, #e8952e)",
       discOpacity: 0.16,
       ringOpacity: 0.5,
-      ringGap: isCompactConceptPreview ? 5 : 10,
+      ringGap: 10,
     };
     
     
@@ -6347,7 +7351,7 @@
       highlightOnlyLink
         .attr("opacity", (e) => shouldHighlightContextEdge(e) ? 1 : 0);
       linkHit
-        .attr("pointer-events", (e) => isHighlightOnlyEdge(e) && !shouldHighlightContextEdge(e) ? "none" : "all");
+        .attr("pointer-events", e => shouldHighlightEdge(e) || isDefaultVisibleEdge(e) ? "all" : "none");
       if (!isPageGraph) {
         linkHit
           .attr("pointer-events", (e) => {
@@ -6684,26 +7688,32 @@
       }
     }
 
+    if (options.previewGeometry) {
+      node.each(function (d) {
+        const { x, y, label } = options.previewGeometry.get(d.id);
+        d.x = x;
+        d.y = y;
+        d3.select(this).select(".graph-label").attr("transform", label);
+      });
+    }
+
     if (isPageGraph) {
       simulation.stop();
-      const settleTicks = Math.max(90, Math.min(isPageGraphModal ? 260 : 190, nodes.length * (isPageGraphModal ? 9 : 7)));
-      for (let i = 0; i < settleTicks; i++) simulation.tick();
-      syncGraphState();
-      fitPageGraphView(false);
-      applyConfiguredInitialView();
-      
-      
-      
-      paintFocalHalo();
-
-      if (isPageGraphModal) {
-        requestAnimationFrame(() => {
-          if (!document.body.contains(container)) return;
-          fitPageGraphView(false);
-          applyConfiguredInitialView();
-          paintFocalHalo();
-        });
+      if (!options.previewGeometry) {
+        const settleTicks = Math.max(90, Math.min(260, nodes.length * 9));
+        for (let i = 0; i < settleTicks; i++) simulation.tick();
       }
+      syncGraphState();
+      paintFocalHalo();
+      if (!options.previewGeometry) {
+        // Place labels at expanded size once, then fit the finished drawing to each view.
+        const labelView = graphConfig.layout.fit_mode === "fit"
+          ? pageFitTransform(layoutBox.width, layoutBox.height, true)
+          : currentZoomTransform;
+        placeGraphLabels(labelView);
+      }
+      fitPageGraphView();
+      applyConfiguredInitialView();
 
       if (!isPageGraphModal && graphConfig.layout.fit_on_resize && typeof ResizeObserver !== "undefined") {
         container.__pageGraphResizeObserver?.disconnect?.();
@@ -6714,7 +7724,7 @@
           resizeFrame = requestAnimationFrame(() => {
             resizeFrame = null;
             syncViewBoxToContainer();
-            fitPageGraphView(false);
+            fitPageGraphView();
           });
         });
         observer.observe(container);
@@ -6722,17 +7732,17 @@
       }
     } else if (usesConceptGraphView) {
       simulation.stop();
-      const settleTicks = Math.max(110, Math.min(240, nodes.length * 2.4));
-      for (let i = 0; i < settleTicks; i++) simulation.tick();
+      applyConceptFocalHighlight();
+      paintFocalHalo();
+      if (!options.previewGeometry) {
+        const settleTicks = Math.max(110, Math.min(240, nodes.length * 2.4));
+        for (let i = 0; i < settleTicks; i++) simulation.tick();
+        spaceConceptNodes(nodes, edges.filter(isDefaultVisibleEdge), layoutBox, kwRadius, isDefaultVisibleNode);
+        placeGraphLabels();
+      }
       syncGraphState();
       fitConceptGraphView(false);
       applyConfiguredInitialView();
-      
-      
-      
-      
-      applyConceptFocalHighlight();
-      paintFocalHalo();
       requestAnimationFrame(() => {
         if (!document.body.contains(container)) return;
         fitConceptGraphView(false);
@@ -6768,6 +7778,13 @@
 
     return {
       getUiState,
+      getPreviewGeometry: getExpandedGeometry,
+      dispose() {
+        document.removeEventListener("keydown", onKeyDown);
+        document.removeEventListener("keyup", onKeyUp);
+        svg.interrupt();
+        simulation.stop();
+      },
       getSiteLabelMode: () => currentSiteLabelMode,
       setUiStateListener,
       setSiteLabelMode,
@@ -7279,16 +8296,7 @@
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
 
-    const modalApi = renderGraph(graphDiv, cloneGraph(graphData), mode, options.highlightKw || null);
-
-    attachGraphControls(graphDiv, {
-      onZoomIn: modalApi.zoomIn,
-      onZoomOut: modalApi.zoomOut,
-      graphData,
-      mode,
-      showButtons: true,
-    });
-    modalApi.setUiStateListener((state) => {
+    function updateStatus(state) {
       if (statusChip) {
         const shouldShow = Boolean(state.shiftFreezeActive && state.activeLabel);
         statusChip.hidden = !shouldShow;
@@ -7296,15 +8304,29 @@
           ? `Pinned: ${state.activeLabel}`
           : "";
       }
+    }
+
+    const modalApi = renderGraph(graphDiv, cloneGraph(graphData), mode, options.highlightKw || null, {
+      previewGeometry: options.getPreviewGeometry?.(),
     });
+    attachGraphControls(graphDiv, {
+      onZoomIn: modalApi.zoomIn,
+      onZoomOut: modalApi.zoomOut,
+      graphData,
+      mode,
+      showButtons: true,
+    });
+    modalApi.setUiStateListener(updateStatus);
 
     function close() {
+      modalApi.dispose();
       overlay.remove();
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("knotis:close-graph-modal", close);
       if (opener?.isConnected && !opener.hidden) opener.focus();
     }
     function onKey(e) {
+      if (document.getElementById("graph-text-modal")) return;
       if (e.key === "Escape") {
         close();
         return;
@@ -7371,10 +8393,13 @@
 
   
   
+  const graphPreviews = new WeakMap();
+
   function enablePageGraphPreviewOpen(container, graphData, mode = "page", modalOptions = {}) {
     if (!container || container.classList.contains("graph-modal__graph")) return;
     if (container.__pageGraphPreviewOpenCleanup) container.__pageGraphPreviewOpenCleanup();
 
+    graphPreviews.set(container, { prepared: graphData, modalOptions });
     let pointerStart = null;
     let suppressNextClick = false;
 
@@ -7432,6 +8457,7 @@
     container.addEventListener("click", onClick, true);
     container.addEventListener("keydown", onKeyDown);
     container.__pageGraphPreviewOpenCleanup = () => {
+      graphPreviews.delete(container);
       container.classList.remove("page-graph-container--clickable");
       managedAttrs.forEach((attr) => container.removeAttribute(attr));
       container.removeEventListener("pointerdown", onPointerDown, true);
@@ -7573,12 +8599,8 @@
         document.querySelectorAll('.page-graph-label[data-graph-label="page"]').forEach((el) => el.remove());
         return;
       }
-      const filtered = prepareGraphForMode(graph, "page");
       const expandedGraph = prepareExpandedPageGraph(graph);
-
-      
-      
-      if (filtered.nodes.length <= 1) {
+      if ((expandedGraph._defaultVisibleNodeIds || expandedGraph.nodes).length <= 1) {
         const staleContainer = document.getElementById("page-graph-container");
         disconnectPageGraphObserver(staleContainer);
         removeGraphFreezeHint(staleContainer);
@@ -7600,12 +8622,15 @@
       await waitForContainerLayout(container);
       if (!document.body.contains(container)) return;
 
-      renderGraph(container, cloneGraph(filtered), "page", null, { disableHover: true });
+      const preview = renderGraph(container, cloneGraph(expandedGraph), "page", null, {
+        disableHover: true,
+      });
       
       container.querySelector(".page-graph-zoom")?.remove();
       const siteGraphAvailable = graphEnabled(graph, "full");
       const modalPageUrl = expandedGraph?._currentPageUrl || "";
       enablePageGraphPreviewOpen(container, expandedGraph, "page", {
+        getPreviewGeometry: preview.getPreviewGeometry,
         actionHref: siteGraphAvailable && modalPageUrl
           ? buildPageSiteGraphHref(modalPageUrl, graph)
           : null,
@@ -7652,6 +8677,11 @@
       const graph = await fetchGraph();
       if (!graphEnabled(graph, "page")) return;
       const requestedPageUrl = String(pageUrl || "").trim();
+      const preview = graphPreviews.get(document.getElementById("page-graph-container"));
+      if (preview && preview.prepared._currentPageUrl === (requestedPageUrl || findPageUrl(graph))) {
+        openGraphModal(preview.prepared, "page", preview.modalOptions);
+        return;
+      }
       const prepared = prepareExpandedPageGraph(graph, requestedPageUrl);
       if (!prepared?.nodes?.length) return;
       const siteGraphAvailable = graphEnabled(graph, "full");
@@ -7678,6 +8708,7 @@
     const cleanKeyword = String(keyword || "").trim();
     if (!container || !cleanKeyword) return null;
 
+    graphPreviews.delete(container);
     container.innerHTML = "";
     container.textContent = "Loading concept graph…";
 
@@ -7706,8 +8737,9 @@
     container.setAttribute("tabindex", "0");
     container.setAttribute("aria-label", `${prepared._conceptKeyword || cleanKeyword} concept graph preview`);
 
-    renderGraph(container, cloneGraph(prepared), "concept", null, { preview: true, disableHover: true });
+    const preview = renderGraph(container, cloneGraph(prepared), "concept", null, { preview: true, disableHover: true });
     const modalOptions = {
+      getPreviewGeometry: preview.getPreviewGeometry,
       title: `${prepared._conceptKeyword || cleanKeyword} concept graph`,
       actionHref: siteGraphAvailable
         ? buildConceptSiteGraphHref(prepared._conceptKeyword || cleanKeyword, graph)
@@ -7748,6 +8780,11 @@
   }
 
   function handleConceptGraphEvent(event) {
+    const preview = graphPreviews.get(event.detail?.preview);
+    if (preview) {
+      openGraphModal(preview.prepared, "concept", preview.modalOptions);
+      return;
+    }
     openConceptGraph(event.detail?.keyword);
   }
 
@@ -7788,5 +8825,65 @@
     }).observe(contentRoot, { childList: true, subtree: false });
   }
 
-  window.Knotis = { initFullGraph, initPageGraph, openConceptGraph, openPageGraph, renderConceptGraphPreview };
-})();
+  window.Knotis = {
+    initFullGraph,
+    initPageGraph,
+    openConceptGraph,
+    openPageGraph,
+    renderConceptGraphPreview,
+    layouts: {
+      pageColumns: seedPageGraphColumnLayout,
+      pageModalBox: pageModalGraphBox,
+      pagePreview: { nodeScale: 1 },
+      conceptColumns: seedConceptGraphLayout,
+      conceptPreview: { layoutBox: pageModalGraphBox, nodeScale: 1 },
+    },
+  };
+
+  // Same helper in knotis-wikilinks.js and knotis-search.js: it has to work without core.
+  // knotis-core.js can fail to load on its own (dropped connection, cut-off transfer), and with
+  // instant navigation no later page re-runs this script. Load core again under a new URL and
+  // start once it is there: once at once, once more on the next page, then give up and say so.
+  function waitForKnotisCore(start, scriptSrc, scriptName) {
+    const state = (window.__knotisCoreRetry ||= { used: 0, loading: false });
+    let reported = false;
+    const giveUp = () => {
+      if (reported) return;
+      reported = true;
+      console.error(`[knotis] knotis-core.js must load before ${scriptName}`);
+    };
+    window.addEventListener("knotis:core-ready", () => start(scriptSrc), { once: true });
+    window.addEventListener("knotis:core-failed", giveUp, { once: true });
+    const retry = () => {
+      if (window.KnotisCore || state.loading) return;
+      if (state.used >= 2) {
+        giveUp();
+        return;
+      }
+      state.used += 1;
+      state.loading = true;
+      const original = document.querySelector('script[src*="knotis-core.js"]:not([src*="knotis-retry="])');
+      const url = new URL(original?.src || "knotis-core.js", scriptSrc || location.href);
+      url.searchParams.set("knotis-retry", String(state.used));
+      console.warn(`[knotis] knotis-core.js is missing; loading it again for ${scriptName} (${state.used}/2)`);
+      const script = document.createElement("script");
+      script.src = url.href;
+      script.async = false;
+      script.addEventListener("load", () => { state.loading = false; });
+      script.addEventListener("error", () => {
+        state.loading = false;
+        if (state.used >= 2) window.dispatchEvent(new Event("knotis:core-failed"));
+      });
+      document.head.appendChild(script);
+    };
+    retry();
+    if (window.document$ && typeof window.document$.subscribe === "function") {
+      let first = true;
+      window.document$.subscribe(() => {
+        if (first) { first = false; return; }
+        retry();
+      });
+    }
+  }
+
+})(document.currentScript?.src);

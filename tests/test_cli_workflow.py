@@ -15,6 +15,19 @@ from knotis import build_site, cli, watch  # noqa: E402
 
 
 class KnotisCliWorkflowTests(unittest.TestCase):
+    def test_asset_stamps_survive_a_page_removed_during_serve(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "knotis-graph.js").write_text("new graph", encoding="utf-8")
+            current = root / "index.html"
+            current.write_text('<script src="assets/knotis-graph.js?v=old"></script>', encoding="utf-8")
+            missing = root / "gone.html"
+            with mock.patch.object(Path, "rglob", return_value=[missing, current]):
+                build_site.stamp_knotis_asset_cache_busters(root, root)
+            self.assertFalse(missing.exists())
+            version = build_site.knotis_asset_versions(root)["knotis-graph.js"]
+            self.assertIn(f"knotis-graph.js?v={version}", current.read_text(encoding="utf-8"))
+
     def test_split_serve_args_drops_forwarding_separator(self) -> None:
         live_reload, watch_enabled, forwarded = cli.split_serve_args(
             ["--no-reload", "--", "--dev-addr", "localhost:8019"]

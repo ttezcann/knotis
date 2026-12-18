@@ -54,6 +54,17 @@ def _clean_search_text(value: str) -> str:
     text = re.sub(r"!\[[^\]]*\]\([^)]+\)(?:\{[^}]*\})?", " ", text)
     text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
     text = _strip_knotis_metadata_attrs(text)
+    # This text is the snippet when only a title matches, so Markdown syntax must not show:
+    # an admonition opener keeps just its title, attribute lists such as { .md-button } and
+    # list markers go. Plain braces (code, sets) stay: an attribute list starts with ., # or key=.
+    text = re.sub(
+        r'^[ \t]*(?:!!!|\?\?\?\+?)[ \t]+[\w-]+(?:[ \t]+[\w-]+)*(?:[ \t]+"([^"\n]*)")?[ \t]*$',
+        lambda match: match.group(1) or " ",
+        text,
+        flags=re.MULTILINE,
+    )
+    text = re.sub(r"\{[ \t]*(?:[.#][\w-]|[\w-]+=)[^{}\n]*\}", " ", text)
+    text = re.sub(r"^[ \t]*[-+*][ \t]+", "", text, flags=re.MULTILINE)
     text = re.sub(r"(^|\n)\s{0,3}#{1,6}\s+", r"\1", text)
     text = re.sub(r"`([^`\n]+)`", r"\1", text)
     text = re.sub(
@@ -100,6 +111,19 @@ def _clean_search_render_inline(value: str) -> str:
     return rest
 
 
+def _table_cells(row: str) -> list[str]:
+    # Keep aliases intact for both the searchable text and the Markdown snippet.
+    row = row[1:-1]
+    cells = []
+    start = 0
+    for token in re.finditer(r"(`+).*?\1|\[\[[^\]]+\]\]|\\\||\|", row):
+        if token.group() == "|":
+            cells.append(row[start:token.start()].strip())
+            start = token.end()
+    cells.append(row[start:].strip())
+    return cells
+
+
 def _clean_search_context_line(
     value: str,
     *,
@@ -119,7 +143,7 @@ def _clean_search_context_line(
             return leading + list_prefix + stripped_body
 
     if preserve_table and re.match(r"^\|.*\|\s*$", stripped_body):
-        cells = [cell.strip() for cell in stripped_body.strip("|").split("|")]
+        cells = _table_cells(stripped_body)
         if cells and all(re.match(r"^:?-{3,}:?$", cell.replace(" ", "")) for cell in cells):
             return leading + list_prefix + ("| " + " | ".join("---" for _ in cells) + " |")
         if preserve_wikilinks:
@@ -129,7 +153,7 @@ def _clean_search_context_line(
         return leading + list_prefix + ("| " + " | ".join(cleaned_cells) + " |")
 
     if re.match(r"^\|.*\|\s*$", stripped_body):
-        cells = [cell.strip() for cell in stripped_body.strip("|").split("|")]
+        cells = _table_cells(stripped_body)
         return leading + " ".join(cell for cell in cells if cell)
 
     if re.match(r"^(?:!!!|\?\?\?)\s+\w+", stripped_body):

@@ -26,6 +26,9 @@
   background: none;
   border: 0;
   font: inherit;
+  /* Buttons center their text by default, so a label that wraps in a narrow table cell
+     would center each line instead of following the cell. */
+  text-align: inherit;
   color: var(--knotis-wikilink-text, var(--knotis-wikilink-color));
   text-decoration: none;
   cursor: pointer;

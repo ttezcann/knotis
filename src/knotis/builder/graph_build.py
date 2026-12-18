@@ -231,7 +231,11 @@ def build_graph(
     # produce A↔B hierarchy cycles that also break the edge pane.
     section_root_keywords_by_page: dict[str, set[str]] = {}
     for occ in graph_occurrences:
-        if occ.get("is_heading_line") and not occ.get("hierarchy_parent_kw"):
+        if (
+            occ.get("is_heading_line")
+            and not occ.get("hierarchy_parent_kw")
+            and not occ.get("repeats_heading_parent")
+        ):
             section_root_keywords_by_page.setdefault(occ["page_url"], set()).add(occ["keyword"])
 
     def valid_hierarchy_parent(parent_kw: str | None, kw: str, page_url: str) -> bool:
@@ -722,8 +726,39 @@ def build_graph(
             for edge in page_graph_page_edges.values()
             if edge["source"] in nodes and edge["target"] in nodes
         ],
+        "page_concept_order": build_page_concept_order(
+            page_graph_occurrences_filtered, nodes, allow_page_graph_keyword
+        ),
         "meta": meta,
     }
+
+
+def build_page_concept_order(occurrences: list[dict], nodes: dict, allow_keyword) -> dict[str, list[str]]:
+    """Each page's concept node ids in order of first appearance on that page.
+
+    The page-graph modal orders its columns by this, so the graph reads top to bottom like
+    the page instead of alphabetically.
+    """
+    by_page: dict[str, list[tuple[int, int, str]]] = {}
+    for position, occ in enumerate(occurrences):
+        page_url = occ.get("page_url")
+        keyword = occ.get("keyword")
+        if not page_url or not keyword or not allow_keyword(keyword, page_url):
+            continue
+        node_id = f"kw:{keyword}"
+        if node_id not in nodes:
+            continue
+        line_idx = occ.get("line_idx")
+        by_page.setdefault(page_url, []).append(
+            (line_idx if isinstance(line_idx, int) else position, position, node_id)
+        )
+    order: dict[str, list[str]] = {}
+    for page_url, entries in by_page.items():
+        seen: dict[str, None] = {}
+        for _line, _position, node_id in sorted(entries):
+            seen.setdefault(node_id, None)
+        order[page_url] = list(seen)
+    return order
 
 
 # ── Nav hierarchy ─────────────────────────────────────────────────────────────

@@ -468,6 +468,42 @@ nav = [
         self.assertIn("<table>", indented_html)
         self.assertIn("figure.png", indented_html)
 
+    def test_table_wikilink_aliases_keep_cells_and_code_intact(self) -> None:
+        html = self.render_markdown_html(
+            "- Header controls\n"
+            "    - | [[Control|Button]] | What it does |\n"
+            "        | --- | --- |\n"
+            "        | **[[Manual saving|Save]] button** | Writes a new project file. |\n"
+            "        | [[Manual saving\\|Save]] | [[Undo|Back]] and [[redo|Forward]] |\n"
+            "        | `[[Example|Code]]` | Literal |\n\n"
+            "```text\n| A | B |\n| --- | --- |\n| [[Example|Code]] | Literal |\n```\n"
+        )
+        self.assertIn("<th>[[Control|Button]]</th>", html)
+        self.assertIn("<td><strong>[[Manual saving|Save]] button</strong></td>", html)
+        self.assertIn("<td>Writes a new project file.</td>", html)
+        self.assertIn("<td>[[Manual saving|Save]]</td>", html)
+        self.assertIn("<td>[[Undo|Back]] and [[redo|Forward]]</td>", html)
+        self.assertIn("<code>[[Example|Code]]</code>", html)
+        self.assertNotIn("Example\\|Code", html)
+
+        single = self.render_markdown_html("| Action |\n| --- |\n| [[Manual saving|Save]] |\n")
+        self.assertIn("<td>[[Manual saving|Save]]</td>", single)
+
+    def test_table_wikilink_aliases_keep_canonical_targets(self) -> None:
+        from knotis.builder.search_index import _clean_search_context_line
+
+        row = "| **[[Manual saving\\|Save]] button** | [[Undo|Back]] |"
+        graph = self.build_graph_for_page(
+            "install.md", "# [[Controls]]\n| Control | Action |\n| --- | --- |\n" + row + "\n",
+        )
+        self.assertIn(("kw:controls", "kw:manual saving"), {
+            (edge["source"], edge["target"]) for edge in graph["page_hierarchy_edges"]
+        })
+        self.assertEqual(_clean_search_context_line(row, preserve_table=True), "| Save button | Back |")
+        self.assertEqual(_clean_search_context_line(
+            row, preserve_table=True, preserve_wikilinks=True,
+        ), row)
+
     def test_all_table_attachment_forms_render_equivalent_html(self) -> None:
         child_forms = {
             "indented": textwrap.dedent(
@@ -2779,6 +2815,22 @@ nav = [
             sibling_edges,
         )
 
+    def test_page_concept_order_follows_first_appearance_on_the_page(self) -> None:
+        # The page-graph modal orders its columns by this, so the graph reads like the page.
+        graph = self.build_graph_for_page(
+            "lesson.md",
+            "# Lesson\n\n"
+            "- [[zeta topic]] comes first.\n"
+            "    - [[yak detail]] sits under it.\n"
+            "- [[alpha topic]] comes second, with [[zeta topic]] again.\n"
+            "    - [[beta detail]] sits under it.\n",
+        )
+
+        self.assertEqual(
+            graph["page_concept_order"]["lesson/"],
+            ["kw:zeta topic", "kw:yak detail", "kw:alpha topic", "kw:beta detail"],
+        )
+
     def test_page_edges_only_connect_pages_to_root_concepts(self) -> None:
         graph = self.build_graph_for_page(
             "lesson.md",
@@ -2837,6 +2889,56 @@ nav = [
             {("relabeling/", "page:relabeling/", "kw:reasons for relabeling")},
         )
 
+    def test_table_status_labels_inherit_wikilink_heading(self) -> None:
+        graph = self.build_graph_for_page(
+            "evidence-tab.md",
+            "# [[Working hypothesis statuses]]\n"
+            "- Each link gets one of four working hypothesis statuses:\n"
+            "    - | Status | When to choose it | What to note in your [[WH memo]] |\n"
+            "      | :--- | --- | ---: |\n"
+            "      | **[[Supports]]** (S) | Confirmed | See [[details]] |\n"
+            "      | **[[Contradicts]]** (C) | Challenged | Example |\n"
+            "      | **[[Refines]]** (R) | Qualified | Example |\n"
+            "      | **[[Expands]]** (E) | Extended | Example |\n"
+            "\n[[Other prose]] | unrelated\n",
+        )
+        parent = "kw:working hypothesis statuses"
+        statuses = {"kw:supports", "kw:contradicts", "kw:refines", "kw:expands"}
+        for edges in (graph["edges"], graph["page_hierarchy_edges"]):
+            children = {
+                e["target"] for e in edges
+                if e["source"] == parent and e.get("relation", "hierarchy") == "hierarchy"
+            }
+            self.assertEqual(children, statuses | {"kw:wh memo"})
+        for edges in (graph["edges"], graph["page_graph_page_edges"]):
+            self.assertFalse(any(
+                e["source"] == "page:evidence-tab/" and e["target"] in statuses for e in edges
+            ))
+
+    def test_table_row_labels_defer_to_explicit_hierarchy(self) -> None:
+        graph = self.build_graph_for_page(
+            "evidence.md",
+            "# [[Overview]]\n"
+            "| Type | Details |\n"
+            "| --- | --- |\n"
+            "| [[Standalone]] | Example |\n"
+            "| [[Supported]] | Example |\n"
+            "## Decide on a [[verdict]]\n"
+            "### When to choose [[Supported]]\n"
+            "# [[Methods]]\n"
+            "- [[Coding]]\n"
+            "    - | Action | Description |\n"
+            "      | --- | --- |\n"
+            "      | [[Group]] | Example |\n",
+        )
+        parents = {
+            (e["source"], e["target"]) for e in graph["edges"] if e["relation"] == "hierarchy"
+        }
+        self.assertIn(("kw:overview", "kw:standalone"), parents)
+        self.assertIn(("kw:verdict", "kw:supported"), parents)
+        self.assertNotIn(("kw:overview", "kw:supported"), parents)
+        self.assertIn(("kw:coding", "kw:group"), parents)
+
     def test_explicit_subheading_nests_under_leading_wikilink_h1(self) -> None:
         graph = self.build_graph_for_page(
             "search.md",
@@ -2862,6 +2964,45 @@ nav = [
             page_graph_page_edges,
             {("search/", "page:search/", "kw:search")},
         )
+
+    def test_repeated_descendant_headings_keep_the_original_parent(self) -> None:
+        graph = self.build_graph_for_page(
+            "lesson.md",
+            "# [[Coding]]\n"
+            "## [[Open codes]]\n"
+            "### Create an [[open codes|open code]]\n"
+            "#### [[Apply an existing code]]: [[open codes|Open code]]\n"
+            "## [[Axial codes]]\n"
+            "### More about [[Axial codes]]\n",
+        )
+
+        expected = {
+            ("kw:coding", "kw:open codes"),
+            ("kw:coding", "kw:axial codes"),
+            ("kw:open codes", "kw:apply an existing code"),
+        }
+        hierarchy = [e for e in graph["edges"] if e["relation"] == "hierarchy"]
+        for edges in (hierarchy, graph["page_hierarchy_edges"]):
+            self.assertEqual({(e["source"], e["target"]) for e in edges}, expected)
+        for edges in (graph["edges"], graph["page_graph_page_edges"]):
+            self.assertEqual(
+                {e["target"] for e in edges if e["source"] == "page:lesson/"},
+                {"kw:coding"},
+            )
+
+    def test_repeated_keyword_in_an_independent_root_heading_stays_a_root(self) -> None:
+        graph = self.build_graph_for_page(
+            "lesson.md",
+            "# [[Coding]]\n"
+            "## [[Open codes]]\n"
+            "# [[Open codes]]\n",
+        )
+
+        self.assertEqual(
+            {edge["target"] for edge in graph["page_graph_page_edges"]},
+            {"kw:coding", "kw:open codes"},
+        )
+        self.assertEqual(graph["page_hierarchy_edges"], [])
 
     def test_page_local_hierarchy_roots_still_connect_to_page(self) -> None:
         _root, docs_dir = self.make_project(
@@ -3294,6 +3435,19 @@ nav = [
         self.assertIn("sex Two-level", first["context"])
         self.assertNotIn("| sex | Two-level |", first["context"])
         self.assertNotIn("r logo", " ".join(first["context"]))
+
+    def test_search_text_drops_admonition_openers_and_attribute_lists(self) -> None:
+        # Title-only matches show this text as their snippet, so Markdown syntax must not leak.
+        from knotis.builder.search_index import _clean_search_text
+
+        text = _clean_search_text(
+            '!!! info "Overview"\n    - An example app.\n    - It sorts notes.\n'
+            '[Start here](start.md){ .md-button .md-button--primary }\n'
+            '??? note\n    Folded body.'
+        )
+        self.assertEqual(text, "Overview An example app. It sorts notes. Start here Folded body.")
+        # Braces in ordinary text and code stay.
+        self.assertEqual(_clean_search_text("f <- function(x) { x + 1 }"), "f <- function(x) { x + 1 }")
 
     def test_search_render_context_preserves_list_prefixed_images_and_admonitions(self) -> None:
         _root, docs_dir = self.make_project()
@@ -5187,6 +5341,15 @@ page_edge_opacity = 1.0
         self.assertEqual(meta["defaults"]["content_tag_colors"], {})
         self.assertEqual(meta["defaults"]["hover"]["dim_non_hovered_percent"], 80)
         self.assertFalse(meta["page_graph"]["nodes"]["show_categories"])
+        self.assertEqual(meta["page_graph"]["nodes"]["keyword_radius"], 15)
+        self.assertEqual(meta["concept_graph"]["labels"]["wrap_chars"], 17)
+        self.assertEqual(meta["concept_graph"]["layout"]["fit_shrink"], 1.0)
+        for mode in ("page_graph", "concept_graph"):
+            edges = meta[mode]["edges"]
+            self.assertEqual(edges["page_width"], 1.1)
+            self.assertEqual(edges["hierarchy_width"], 1.4)
+            self.assertEqual(edges["sibling_width"], 0.8)
+            self.assertEqual(edges["sibling_opacity"], 0.35)
         self.assertFalse(meta["site_graph"]["ui"]["show_expand_button"])
         self.assertEqual(meta["site_graph"]["ui"]["label_mode"], "all")
         self.assertEqual(meta["site_graph"]["ui"]["keyword_label_zoom_threshold"], 1.35)

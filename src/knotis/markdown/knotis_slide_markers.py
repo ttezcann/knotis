@@ -268,7 +268,8 @@ def _admonition_title(line: str) -> str:
 def _table_signature(lines: list[str]) -> str:
     for line in lines:
         if "|" in line and not TABLE_DELIM_RE.match(line):
-            parts = [part.strip() for part in line.strip().strip("|").split("|")]
+            # Resolve header aliases before looking for the first cell boundary.
+            parts = _normalize_text(line).strip("|").split("|")
             signature = _first_nonempty(parts)
             if signature:
                 return signature
@@ -2408,6 +2409,32 @@ def _append_marker_record(
     return source_order + 1
 
 
+class TableWikilinkPreprocessor(Preprocessor):
+    # Markdown already protects pipes inside inline code. Keep those spans literal.
+    _tokens = re.compile(r"(`+).*?\1|\[\[[^\]\n]+\]\]")
+
+    @staticmethod
+    def _protect_alias(match: re.Match) -> str:
+        if match.group(1):
+            return match.group()
+        return re.sub(r"(?<!\\)\|", r"\\|", match.group())
+
+    def run(self, lines: list[str]) -> list[str]:
+        # Run after fenced code is stashed and before Markdown splits table cells.
+        in_table = False
+        for index, line in enumerate(lines):
+            if "|" not in line:
+                in_table = False
+                continue
+            if not in_table and index + 1 < len(lines):
+                # Python-Markdown also accepts a single bordered column.
+                separator = lines[index + 1]
+                in_table = "|" in separator and bool(re.fullmatch(r"[\s|:-]+", separator))
+            if in_table and "[[" in line:
+                lines[index] = self._tokens.sub(self._protect_alias, line)
+        return lines
+
+
 class KnotisSlideMarkerPreprocessor(Preprocessor):
     def run(self, lines: list[str]) -> list[str]:
         lines = _normalize_raw_iframe_blocks(lines)
@@ -2726,6 +2753,7 @@ class KnotisSlideMarkerPostprocessor(Postprocessor):
 class KnotisSlideMarkersExtension(Extension):
     def extendMarkdown(self, md):
         md.preprocessors.register(KnotisSlideMarkerPreprocessor(md), "knotis_slide_markers", 37)
+        md.preprocessors.register(TableWikilinkPreprocessor(md), "knotis_table_wikilinks", 15)
         md.treeprocessors.register(KnotisSlideMarkerTreeprocessor(md), "knotis_slide_marker_tree", 0)
         md.postprocessors.register(KnotisSlideMarkerPostprocessor(md), "knotis_slide_marker_post", 0)
 

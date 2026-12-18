@@ -1,6 +1,73 @@
 (function () {
   "use strict";
 
+  // A Knotis script that fails to load (dropped connection, cut-off transfer) would stay
+  // missing for the whole visit: instant navigation swaps page content without re-running
+  // scripts. Load it again under a new URL, so a bad cached copy is not reused either: once
+  // at once, and once more on the next page if that also fails.
+  const SCRIPT_RETRY_PARAM = "knotis-retry";
+  const MAX_SCRIPT_RETRIES = 2;
+  const CORE_SCRIPT_SRC =
+    document.currentScript?.src || document.querySelector('script[src*="knotis-core.js"]')?.src || "";
+  const scriptRetriesUsed = new Map();
+  const scriptRetriesForNextPage = new Set();
+
+  function scriptRetryBase(src) {
+    const url = new URL(src, location.href);
+    url.searchParams.delete(SCRIPT_RETRY_PARAM);
+    return url.href;
+  }
+
+  // Only scripts in core's own folder: in legacy sites that folder is `assets/`, whose
+  // subfolders hold Zensical's own bundle.
+  function isKnotisAssetScript(src) {
+    if (!CORE_SCRIPT_SRC || !src) return false;
+    try {
+      return new URL(".", scriptRetryBase(src)).href === new URL(".", CORE_SCRIPT_SRC).href;
+    } catch (err) {
+      console.warn("[knotis] could not compare script URL", src, err);
+      return false;
+    }
+  }
+
+  function scriptName(base) {
+    return base.split("?")[0].split("/").pop();
+  }
+
+  function retryKnotisScript(base) {
+    const used = scriptRetriesUsed.get(base) || 0;
+    const name = scriptName(base);
+    scriptRetriesUsed.set(base, used + 1);
+    const url = new URL(base);
+    url.searchParams.set(SCRIPT_RETRY_PARAM, String(used + 1));
+    console.warn(`[knotis] ${name} failed to load; loading it again (${used + 1}/${MAX_SCRIPT_RETRIES})`);
+    const script = document.createElement("script");
+    script.src = url.href;
+    // Retried scripts run in the order they failed, like the original tags.
+    script.async = false;
+    document.head.appendChild(script);
+  }
+
+  function onScriptLoadError(event) {
+    const script = event.target;
+    if (script?.tagName !== "SCRIPT" || !isKnotisAssetScript(script.src)) return;
+    const base = scriptRetryBase(script.src);
+    const used = scriptRetriesUsed.get(base) || 0;
+    if (used === 0) retryKnotisScript(base);
+    else if (used >= MAX_SCRIPT_RETRIES) {
+      console.error(`[knotis] ${scriptName(base)} could not be loaded after ${used} retries`);
+    } else scriptRetriesForNextPage.add(base);
+  }
+
+  function retryFailedScriptsForNewPage() {
+    const pending = Array.from(scriptRetriesForNextPage);
+    scriptRetriesForNextPage.clear();
+    pending.forEach(retryKnotisScript);
+  }
+
+  // Load errors do not bubble, so listen in the capture phase.
+  window.addEventListener("error", onScriptLoadError, true);
+
   function isPlainObject(value) {
     return Boolean(value) && typeof value === "object" && !Array.isArray(value);
   }
@@ -145,10 +212,27 @@
     window.document$.subscribe(() => {
       if (first) { first = false; return; }
       initKnotisCorePageEnhancements();
+      retryFailedScriptsForNewPage();
     });
   }
 
+  // Pane and search previews read Markdown directly, before the page renderer
+  // has protected pipes inside wikilinks, escaped text and code spans.
+  function splitTableCells(line) {
+    const row = line.trim().replace(/^\||\|$/g, "");
+    const cells = [];
+    let start = 0;
+    for (const token of row.matchAll(/(`+).*?\1|\[\[[^\]]+\]\]|\\\||\|/g)) {
+      if (token[0] !== "|") continue;
+      cells.push(row.slice(start, token.index).trim());
+      start = token.index + 1;
+    }
+    cells.push(row.slice(start).trim());
+    return cells;
+  }
+
   window.KnotisCore = {
+    splitTableCells,
     isPlainObject,
     deepClone,
     deepMerge,
@@ -158,4 +242,6 @@
     initMocNavPersistence,
     initGeneratedAccessibility,
   };
+  // Scripts that ran while core was missing wait for this to start.
+  window.dispatchEvent(new Event("knotis:core-ready"));
 })();

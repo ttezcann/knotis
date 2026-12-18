@@ -28,6 +28,7 @@ from .scan_context import (
     build_list_parent_line_map,
     build_paragraph_group_map,
     build_parent_chain_map,
+    build_table_label_map,
     extract_wikilink_targets,
     find_transparent_list_parent_keyword,
     get_bullet_context,
@@ -71,6 +72,8 @@ def parse_md_file(md_path: Path) -> list[dict]:
     parent_chain_map = build_parent_chain_map(lines)
     linked_list_ancestor_chain_map = build_linked_list_ancestor_chain_map(lines)
     paragraph_group_map = build_paragraph_group_map(lines)
+    table_labels = build_table_label_map(scan_raw.splitlines())
+    table_candidates: list[tuple[dict, str, str]] = []
 
     page_title = page_title_from_path(md_path)
     page_url = knotis_site_io.page_url_from_path(md_path)
@@ -129,6 +132,8 @@ def parse_md_file(md_path: Path) -> list[dict]:
         else:
             heading_parent_kw = None
 
+        # Suppressing a self-link must not turn a nested heading into a page root.
+        repeats_heading_parent = is_heading_line and heading_parent_kw == keyword
         if heading_parent_kw == keyword:
             heading_parent_kw = None
         paragraph_parent_kw = None
@@ -308,9 +313,35 @@ def parse_md_file(md_path: Path) -> list[dict]:
                 "section_kw_offset": sec_offset,
                 "line_idx": line_idx,
                 "is_heading_line": is_heading_line,
+                "repeats_heading_parent": repeats_heading_parent,
                 "is_structural_list_keyword": is_structural_list_keyword,
             }
         )
+
+        if line_idx in table_labels and mode != "reference":
+            header_idx, label_start = table_labels[line_idx]
+            if char_pos - line_starts[line_idx] != label_start:
+                continue
+            # The table header carries the list marker. Links in its column
+            # names are not parents of the rows.
+            parent = find_transparent_list_parent_keyword(
+                lines, header_idx, list_parent_line_map, keyword,
+            )
+            if parent:
+                table_candidates.append((occurrences[-1], parent, "list"))
+            elif current_heading_kw in heading_line_keywords and current_heading_kw != keyword:
+                table_candidates.append((occurrences[-1], current_heading_kw, "section_heading"))
+
+    if table_candidates:
+        # A summary table can precede the headings that define its row labels.
+        defined = {
+            occ["keyword"] for occ in occurrences
+            if occ["is_heading_line"] or occ["hierarchy_parent_kw"]
+        }
+        for occ, parent, source in table_candidates:
+            if occ["keyword"] not in defined:
+                occ["hierarchy_parent_kw"] = parent
+                occ["hierarchy_parent_source"] = source
 
     return occurrences
 

@@ -1,13 +1,13 @@
-(function () {
+(function knotisSearch(currentScriptSrc) {
   "use strict";
 
   if (!window.KnotisCore) {
-    console.error("[knotis] knotis-core.js must load before knotis-search.js");
+    waitForKnotisCore(knotisSearch, currentScriptSrc, "knotis-search.js");
     return;
   }
   const { escapeHtml } = window.KnotisCore;
 
-  const SCRIPT_BASE = document.currentScript?.src || location.href;
+  const SCRIPT_BASE = currentScriptSrc || location.href;
   function siteBaseFromScript(src) {
     try {
       const url = new URL(src || location.href, location.href);
@@ -1482,7 +1482,7 @@
   }
 
   function parseWikilinkRaw(raw) {
-    const parts = String(raw || "").split("|");
+    const parts = String(raw || "").replace(/\\\|/g, "|").split("|");
     const target = (parts[0] || "").trim();
     const rawLabel = parts.length > 1 ? parts.slice(1).join("|").trim() : target;
     const isReference = parts.length > 1 && ["ref", "reference"].includes(rawLabel.toLowerCase());
@@ -1859,9 +1859,10 @@
 
   function parseMarkdownImage(line) {
     const candidate = stripListPrefix(line).trim();
-    const match = candidate.match(/^!\[([^\]]*)\]\(([^)]+)\)(?:\{[^}]*\})?\s*$/);
+    const match = candidate.match(/^!\[([^\]]*)\]\(([^)]+)\)(\{[^}]*\})?\s*$/);
     if (!match) return null;
-    return { alt: match[1] || "", src: match[2] || "" };
+    const width = (match[3] || "").match(/\bwidth\s*=\s*["']?(\d+(?:\.\d+)?)(px)?["']?/i);
+    return { alt: match[1] || "", src: match[2] || "", width: width ? Number(width[1]) : null };
   }
 
   function isMarkerlessBlockLine(line) {
@@ -2117,7 +2118,7 @@
   function parseTableLine(line) {
     const normalized = normalizeTableRow(line);
     if (!normalized) return null;
-    return normalized.slice(1, -1).split("|").map((cell) => cell.trim());
+    return window.KnotisCore.splitTableCells(normalized);
   }
 
   function isTableSeparator(line) {
@@ -2261,7 +2262,12 @@
       const image = parseMarkdownImage(line);
       if (image) {
         closeForMarkerlessBlock(line);
-        const figure = `<figure class="knotis-search-figure"><img src="${escapeAttr(imageUrl(image.src, pageUrl))}" alt="${escapeAttr(image.alt || "Search preview image")}" loading="lazy" onerror="this.closest('figure')?.classList.add('knotis-search-figure--missing'); this.remove();"><figcaption>[figure here]</figcaption></figure>`;
+        // Like the page: a #only-light / #only-dark copy shows in its colour scheme only (see
+        // knotis-search.css), and a width from the attribute list caps the preview.
+        const scheme = String(image.src).match(/#only-(light|dark)\s*$/)?.[1];
+        const figureClass = scheme ? `knotis-search-figure knotis-search-figure--only-${scheme}` : "knotis-search-figure";
+        const widthStyle = image.width ? ` style="max-width: ${image.width}px"` : "";
+        const figure = `<figure class="${figureClass}"><img src="${escapeAttr(imageUrl(image.src, pageUrl))}" alt="${escapeAttr(image.alt || "Search preview image")}"${widthStyle} loading="lazy" onerror="this.closest('figure')?.classList.add('knotis-search-figure--missing'); this.remove();"><figcaption>[figure here]</figcaption></figure>`;
         html += wrapSnippetMarkerlessBlock(figure, line, depthStack);
         continue;
       }
@@ -3411,4 +3417,51 @@
       else boot();
     });
   }
-})();
+
+  // Same helper in knotis-wikilinks.js and knotis-graph.js: it has to work without core.
+  // knotis-core.js can fail to load on its own (dropped connection, cut-off transfer), and with
+  // instant navigation no later page re-runs this script. Load core again under a new URL and
+  // start once it is there: once at once, once more on the next page, then give up and say so.
+  function waitForKnotisCore(start, scriptSrc, scriptName) {
+    const state = (window.__knotisCoreRetry ||= { used: 0, loading: false });
+    let reported = false;
+    const giveUp = () => {
+      if (reported) return;
+      reported = true;
+      console.error(`[knotis] knotis-core.js must load before ${scriptName}`);
+    };
+    window.addEventListener("knotis:core-ready", () => start(scriptSrc), { once: true });
+    window.addEventListener("knotis:core-failed", giveUp, { once: true });
+    const retry = () => {
+      if (window.KnotisCore || state.loading) return;
+      if (state.used >= 2) {
+        giveUp();
+        return;
+      }
+      state.used += 1;
+      state.loading = true;
+      const original = document.querySelector('script[src*="knotis-core.js"]:not([src*="knotis-retry="])');
+      const url = new URL(original?.src || "knotis-core.js", scriptSrc || location.href);
+      url.searchParams.set("knotis-retry", String(state.used));
+      console.warn(`[knotis] knotis-core.js is missing; loading it again for ${scriptName} (${state.used}/2)`);
+      const script = document.createElement("script");
+      script.src = url.href;
+      script.async = false;
+      script.addEventListener("load", () => { state.loading = false; });
+      script.addEventListener("error", () => {
+        state.loading = false;
+        if (state.used >= 2) window.dispatchEvent(new Event("knotis:core-failed"));
+      });
+      document.head.appendChild(script);
+    };
+    retry();
+    if (window.document$ && typeof window.document$.subscribe === "function") {
+      let first = true;
+      window.document$.subscribe(() => {
+        if (first) { first = false; return; }
+        retry();
+      });
+    }
+  }
+
+})(document.currentScript?.src);

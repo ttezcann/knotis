@@ -748,6 +748,16 @@ body[data-md-scrolllock] {
   width: auto;
 }
 
+/* A page shows a #only-light / #only-dark image in its colour scheme only. Zensical's own rule
+   loses to the display: block above, so search hides the figure, and a list item holding only
+   that figure, itself. */
+[data-md-color-scheme="slate"] .knotis-search .knotis-search-figure--only-light,
+body:not([data-md-color-scheme="slate"]) .knotis-search .knotis-search-figure--only-dark,
+[data-md-color-scheme="slate"] .knotis-search li:has(> .knotis-search-figure--only-light:only-child),
+body:not([data-md-color-scheme="slate"]) .knotis-search li:has(> .knotis-search-figure--only-dark:only-child) {
+  display: none !important;
+}
+
 .knotis-search .knotis-search-figure figcaption {
   background: color-mix(in srgb, var(--md-code-bg-color) 92%, var(--md-default-bg-color));
   border-radius: 0.12rem;

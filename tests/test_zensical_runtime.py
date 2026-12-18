@@ -19,8 +19,8 @@ class ZensicalRuntimeTests(unittest.TestCase):
         self.module = zensical_runtime
 
     def test_pinned_version_constant(self) -> None:
-        self.assertEqual(self.module.ZENSICAL_VERSION, "0.0.72")
-        self.assertEqual(self.module.ZENSICAL_REQUIREMENT, "zensical==0.0.72")
+        self.assertEqual(self.module.ZENSICAL_VERSION, "0.1.7")
+        self.assertEqual(self.module.ZENSICAL_REQUIREMENT, "zensical==0.1.7")
 
     def test_runtime_pin_matches_package_dependency(self) -> None:
         # ensure_zensical() pip-installs the runtime pin, so drift from the

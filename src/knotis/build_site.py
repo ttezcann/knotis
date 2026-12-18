@@ -46,13 +46,21 @@ def stamp_knotis_asset_cache_busters(site_dir: Path, assets_dir: Path) -> None:
     if not versions:
         return
     for html_path in site_dir.rglob("*.html"):
-        text = html_path.read_text(encoding="utf-8")
-        updated = text
-        for name, version in versions.items():
-            pattern = rf'((?:href|src)="[^"]*/{re.escape(name)})(?:\?v=[^"]*)?(")'
-            updated = re.sub(pattern, rf"\1?v={version}\2", updated)
-        if updated != text:
-            html_path.write_text(updated, encoding="utf-8")
+        # Zensical can replace the tree between discovery and stamping during serve.
+        # Reuse the open handle so a removed page is never recreated with stale HTML.
+        try:
+            with html_path.open("r+", encoding="utf-8") as page:
+                text = page.read()
+                updated = text
+                for name, version in versions.items():
+                    pattern = rf'((?:href|src)="[^"]*/{re.escape(name)})(?:\?v=[^"]*)?(")'
+                    updated = re.sub(pattern, rf"\1?v={version}\2", updated)
+                if updated != text:
+                    page.seek(0)
+                    page.write(updated)
+                    page.truncate()
+        except FileNotFoundError:
+            continue
 
 
 def knotis_search_enabled(repo_root: Path) -> bool:
